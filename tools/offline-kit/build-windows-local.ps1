@@ -6,7 +6,10 @@
     Local counterpart of workflows/package-windows-selfuse.yml.
     Same order of operations, no GitHub Actions and no self-hosted runner:
 
-      generate apps/desktop/.env.windows  ->  patch two TS arrays
+      generate apps/desktop/.env.windows
+      -> check plugin versions at build time (.selfuse-check/)
+      -> stage third-party plugin tarballs + dependency closure (.selfuse-community/)
+      -> patch TS arrays (ROOT_PACKAGES / defaultInputs / duplicate guard / web bundles)
       -> pnpm install --frozen-lockfile  -> --check preflight
       -> pnpm run package:desktop:win:x64:unsigned  -> verify artifacts
 
@@ -23,12 +26,19 @@
 
 .EXAMPLE
     .\build-windows-local.ps1 -ExtraBundles '@deepseek-ai/dsh-subagent-codex, @deepseek-ai/dsh-timeline' -CompressionLevel 7
+
+    # Third-party npm plugins are downloaded as tarballs and bundled into the exe:
+    .\build-windows-local.ps1 -CommunityPlugins 'dsh-context, dsh-guizang-design'
 #>
 [CmdletBinding()]
 param(
     [string] $RepoRoot = (Get-Location).Path,
     [string] $ExtraBundles = '@deepseek-ai/dsh-subagent-codex, @deepseek-ai/dsh-subagent-claude-code',
     [bool]   $EnableExtraBundles = $true,
+    # Third-party npm packages (bare name = npm latest at build time; pin with name@version).
+    [string] $CommunityPlugins = 'dsh-context, dsh-guizang-design',
+    [bool]   $CommunityClosure = $true,
+    [switch] $SkipCommunityStage,
     [ValidateSet('3', '7')]
     [string] $CompressionLevel = '3',
     [string] $BuildVersion = '',
@@ -89,18 +99,172 @@ if ((Test-Path -LiteralPath $envPath) -and -not $ForceEnv) {
     Info "generated unsigned .env.windows (no secrets)"
 }
 
+# ------------------------------------------- build-time plugin version check ----
+# The fork keeps moving, so never rely on hardcoded plugin versions. Resolve
+# every plugin again here: workspace bundles from the checked-out source,
+# community plugins from npm latest (or the pinned version in the input).
+# Report -> .selfuse-check/plugin-versions.tsv; pinned community specs ->
+# .selfuse-check/community-resolved.txt consumed by the staging step below.
+$checkDir = Join-Path $root '.selfuse-check'
+New-Item -ItemType Directory -Path $checkDir -Force | Out-Null
+$reportPath = Join-Path $checkDir 'plugin-versions.tsv'
+$resolvedPath = Join-Path $checkDir 'community-resolved.txt'
+[IO.File]::WriteAllText($reportPath, '', $enc)
+[IO.File]::WriteAllText($resolvedPath, '', $enc)
+function Append-Line([string] $path, [string] $text) {
+    [IO.File]::AppendAllText($path, $text + "`n", [Text.UTF8Encoding]::new($false))
+}
+$officialBundles = @($ExtraBundles -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+$communitySpecInput = @($CommunityPlugins -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+$ref = (& git -C $root rev-parse --abbrev-ref HEAD).Trim()
+if (-not $ref) { $ref = 'local' }
+foreach ($name in $officialBundles) {
+    if ($name -cnotmatch '^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$') { Fail "Invalid official bundle name: $name" }
+    $found = ''
+    foreach ($dir in @('apps','packages')) {
+        $base = Join-Path $root $dir
+        if (-not (Test-Path -LiteralPath $base -PathType Container)) { continue }
+        $pkgs = @(Get-ChildItem -LiteralPath $base -Recurse -Filter 'package.json' -File -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -notmatch '[\\/]node_modules[\\/]' })
+        foreach ($p in $pkgs) {
+            try { $j = Get-Content -LiteralPath $p.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { continue }
+            if ([string]$j.name -eq $name) { $found = [string]$j.version; break }
+        }
+        if ($found) { break }
+    }
+    if (-not $found) { Fail "Cannot read source version for workspace bundle $name" }
+    $source = 'source ref ' + $ref
+    Append-Line $reportPath ($name + "`t" + $found + "`t" + $found + "`t" + $source)
+    Info "checked $name = $found ($source)"
+}
+if (-not $SkipCommunityStage) {
+    foreach ($spec in $communitySpecInput) {
+        if ($spec -cnotmatch '^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(?:@[0-9A-Za-z][0-9A-Za-z.+_-]*)?$') { Fail "Invalid community plugin spec: $spec" }
+        $name = $spec; $pinned = ''
+        if ($spec -match '^(@[^/]+/[^@]+|[^@]+)@(.+)$') { $name = $Matches[1]; $pinned = $Matches[2] }
+        $latest = (& npm view $name version).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $latest) { Fail "Could not read npm latest for $name" }
+        if ($pinned) { $used = $pinned; $source = 'pinned by input' }
+        else { $used = $latest; $source = 'npm latest' }
+        Append-Line $reportPath ($name + "`t" + $used + "`t" + $latest + "`t" + $source)
+        Append-Line $resolvedPath ($name + '@' + $used)
+        Info "checked $name = $used (npm latest $latest, $source)"
+    }
+}
+$reportLines = @([IO.File]::ReadAllText($reportPath, $enc) -split "`n" | Where-Object { $_.Trim() })
+if ($reportLines.Count -gt 0) {
+    Info 'plugin version check report (name | used | npm latest | source):'
+    foreach ($line in $reportLines) { Info "  $($line -replace "`t", ' | ')" }
+}
+
+# ------------------------------------------------- third-party plugins ----
+# Third-party npm packages are NOT workspace members, so release:pack cannot
+# tarball them. Resolve their dependency closure into .selfuse-community/*.tgz
+# and add that directory to prepare-package-set.ts defaultInputs below.
+$communityDir = Join-Path $root '.selfuse-community'
+$communityNames = @()
+if ($CommunityPlugins -and -not $SkipCommunityStage) {
+    $specs = @($CommunityPlugins -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+    $specPattern = '^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(?:@[0-9A-Za-z][0-9A-Za-z.+_-]*)?$'
+    foreach ($s in $specs) {
+        if ($s -cnotmatch $specPattern) { Fail "Invalid community plugin spec: $s" }
+    }
+    # Pin to the build-time checked versions so tarballs match the report.
+    if (Test-Path -LiteralPath $resolvedPath -PathType Leaf) {
+        $pinned = @([IO.File]::ReadAllText($resolvedPath, $enc) -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+        if ($pinned.Count -gt 0) {
+            Info "using build-time checked specs: $($pinned -join ', ')"
+            $specs = $pinned
+        }
+    }
+    $communityNames = @($specs | ForEach-Object {
+        if ($_ -match '^(@[^/]+/[^@]+)(?:@.+)?$') { $Matches[1] }
+        elseif ($_ -match '^([^@]+)(?:@.+)?$') { $Matches[1] }
+        else { Fail "Cannot parse package name from: $_" }
+    })
+    New-Item -ItemType Directory -Path $communityDir -Force | Out-Null
+    Get-ChildItem -LiteralPath $communityDir -File | Remove-Item -Force
+    [IO.File]::WriteAllText((Join-Path $communityDir 'community-names.txt'), ($communityNames -join "`n") + "`n", $enc)
+    Info "resolving community plugin closure: $($specs -join ', ')"
+
+    $lockDir = Join-Path $env:TEMP 'selfuse-community-lock'
+    New-Item -ItemType Directory -Path $lockDir -Force | Out-Null
+    @{ name='selfuse-community-lock'; version='1.0.0'; private=$true } | ConvertTo-Json -Compress |
+        Set-Content -LiteralPath (Join-Path $lockDir 'package.json') -Encoding ascii
+    $npmArgs = @('install','--package-lock-only','--legacy-peer-deps','--ignore-scripts','--no-audit','--no-fund','--prefix',$lockDir) + $specs
+    & npm @npmArgs
+    if ($LASTEXITCODE -ne 0) { Fail 'npm could not resolve the community plugin dependency closure' }
+
+    $lockFile = Join-Path $lockDir 'package-lock.json'
+    if (-not (Test-Path -LiteralPath $lockFile -PathType Leaf)) { Fail 'package-lock.json was not generated' }
+    $lock = [IO.File]::ReadAllText($lockFile, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+    $seen = @{}
+    $targets = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $lock.packages) {
+        foreach ($prop in $lock.packages.PSObject.Properties) {
+            $key = [string]$prop.Name
+            $idx = $key.LastIndexOf('node_modules/')
+            if ($idx -lt 0) { continue }
+            $pkgName = $key.Substring($idx + 'node_modules/'.Length)
+            $version = [string]$prop.Value.version
+            $url = [string]$prop.Value.resolved
+            if (-not $pkgName -or -not $version -or -not $url) { continue }
+            if ($pkgName.StartsWith('@deepseek-ai/')) { continue }
+            if ($seen.ContainsKey($pkgName)) { continue }
+            $seen[$pkgName] = $true
+            $targets.Add([pscustomobject]@{ Name=$pkgName; Version=$version; Url=$url })
+        }
+    }
+    foreach ($n in $communityNames) {
+        if (-not $seen.ContainsKey($n)) {
+            $v = (& npm view "$n" version).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $v) { Fail "npm view failed for $n" }
+            $url = (& npm view "$n@$v" dist.tarball).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $url) { Fail "npm view tarball failed for $n" }
+            $targets.Add([pscustomobject]@{ Name=$n; Version=$v; Url=$url })
+            $seen[$n] = $true
+        }
+    }
+    if (-not $CommunityClosure) { $targets = @($targets | Where-Object { $communityNames -contains $_.Name }) }
+    foreach ($t in $targets) {
+        $safe = ($t.Name -replace '[^A-Za-z0-9._-]','-') + '-' + ($t.Version -replace '[^A-Za-z0-9._-]','-') + '.tgz'
+        $dest = Join-Path $communityDir $safe
+        $ok = $false
+        for ($attempt = 1; $attempt -le 3 -and -not $ok; $attempt++) {
+            try {
+                Invoke-WebRequest -Uri $t.Url -OutFile $dest -UseBasicParsing -TimeoutSec 120
+                $ok = $true
+            } catch {
+                "  retry $attempt for $($t.Name): $($_.Exception.Message)"
+            }
+        }
+        if (-not $ok) { Fail "failed to download $($t.Name)@$($t.Version) from $($t.Url)" }
+    }
+    $nTgz = @(Get-ChildItem -LiteralPath $communityDir -Filter '*.tgz' -File).Count
+    if ($nTgz -eq 0) { Fail 'no community tarballs staged' }
+    Info "staged $nTgz community tarball(s) in $communityDir"
+} elseif ($SkipCommunityStage) {
+    $namesFile = Join-Path $communityDir 'community-names.txt'
+    if (Test-Path -LiteralPath $namesFile) {
+        $communityNames = @([IO.File]::ReadAllText($namesFile) -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+        Info "SkipCommunityStage: reusing $communityDir ($($communityNames -join ', '))"
+    }
+}
+
 # ------------------------------------------------------------ bundle list ----
-$list = @($ExtraBundles -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+$official = @($ExtraBundles -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+$list = @($official + $communityNames | Select-Object -Unique)
 if ($list.Count -gt 0) {
     foreach ($name in $list) {
         if ($name -cnotmatch '^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$') {
-            Fail "Invalid npm package name in -ExtraBundles: $name"
+            Fail "Invalid npm package name: $name"
         }
     }
     Info "bundles: $($list -join ', ')"
 
     # 1) Desktop runtime closure roots
     $setText = [IO.File]::ReadAllText($setPath, $enc)
+    $setDirty = $false
     $m = [regex]::Match($setText, '(const ROOT_PACKAGES\s*=\s*\[)([^\]]*)(\]\s*as const)')
     if (-not $m.Success) { Fail "Unexpected $setPath layout - check ROOT_PACKAGES" }
     $inner = $m.Groups[2].Value
@@ -108,9 +272,32 @@ if ($list.Count -gt 0) {
     if ($add.Count -gt 0) {
         $newInner = $inner.TrimEnd().TrimEnd(',') + ', ' + (($add | ForEach-Object { "'" + $_ + "'" }) -join ', ')
         $setText = $setText.Substring(0, $m.Groups[2].Index) + $newInner + $setText.Substring($m.Groups[2].Index + $m.Groups[2].Length)
-        [IO.File]::WriteAllText($setPath, $setText, $enc)
+        $setDirty = $true
         Info "patched ROOT_PACKAGES (+$($add.Count))"
     } else { Info 'ROOT_PACKAGES already contains every requested bundle' }
+
+    # 1b) Let prepare:packages scan the staged third-party tarballs.
+    if ($communityNames.Count -gt 0) {
+        $di = [regex]::Match($setText, '(const defaultInputs\s*=\s*\[)([^\]]*)(\])')
+        if (-not $di.Success) { Fail "Unexpected $setPath layout - check defaultInputs" }
+        if ($di.Groups[2].Value -notmatch '\.selfuse-community') {
+            $diInner = $di.Groups[2].Value.TrimEnd().TrimEnd(',') + ", join(REPOSITORY_ROOT, '.selfuse-community')"
+            $setText = $setText.Substring(0, $di.Groups[2].Index) + $diInner + $setText.Substring($di.Groups[2].Index + $di.Groups[2].Length)
+            $setDirty = $true
+            Info 'patched defaultInputs (+ .selfuse-community)'
+        } else { Info 'defaultInputs already includes .selfuse-community' }
+    }
+
+    # 1c) Official tarballs are scanned first; skip duplicate names instead of aborting.
+    $dupNeedle = 'if (available.has(name)) throw new Error(`desktop package set: duplicate packed package ${name}`)'
+    if ($setText.Contains($dupNeedle)) {
+        $setText = $setText.Replace($dupNeedle, 'if (available.has(name)) continue')
+        $setDirty = $true
+        Info 'patched duplicate-package guard to skip duplicates'
+    } else {
+        Info 'NOTE: duplicate-package guard not found; upstream layout changed, keeping original'
+    }
+    if ($setDirty) { [IO.File]::WriteAllText($setPath, $setText, $enc) }
 
     # 2) web profile template (auto-enable after install)
     if ($EnableExtraBundles) {
@@ -163,14 +350,84 @@ $exes = @(Get-ChildItem -LiteralPath $outDir -Filter '*.exe' -File -ErrorAction 
 if ($exes.Count -eq 0) { Fail "No .exe produced under $outDir" }
 foreach ($f in $exes) { Info "installer: $($f.FullName)  $([math]::Round($f.Length/1MB,1)) MB" }
 
+# Subagent plugins are dispatch shells; ship DeepSeek endpoint templates next
+# to the installer. Placeholders only, no key embedded.
+$tplDir = Join-Path $root 'subagent-endpoints'
+New-Item -ItemType Directory -Path $tplDir -Force | Out-Null
+$codexTpl = @(
+    '# Copy to: %USERPROFILE%\.codex\config.toml',
+    '# Replace YOUR_DEEPSEEK_API_KEY with a key from https://platform.deepseek.com/api_keys',
+    '# DeepSeek officially supports Codex over the Responses API.',
+    'model = "deepseek-flash"',
+    'model_provider = "deepseek"',
+    'preferred_auth_method = "apikey"',
+    'forced_login_method = "api"',
+    'model_reasoning_effort = "high"',
+    '',
+    '[model_providers.deepseek]',
+    'name = "deepseek"',
+    'base_url = "https://api.deepseek.com/"',
+    'wire_api = "responses"',
+    'experimental_bearer_token = "YOUR_DEEPSEEK_API_KEY"'
+)
+[IO.File]::WriteAllText((Join-Path $tplDir 'codex-config.toml.example'), (($codexTpl -join "`n") + "`n"), $enc)
+$claudeTpl = @(
+    '{',
+    '  "env": {',
+    '    "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",',
+    '    "ANTHROPIC_AUTH_TOKEN": "YOUR_DEEPSEEK_API_KEY",',
+    '    "ANTHROPIC_MODEL": "deepseek-flash[1m]",',
+    '    "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-flash[1m]",',
+    '    "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash[1m]",',
+    '    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash",',
+    '    "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-flash"',
+    '  }',
+    '}'
+)
+[IO.File]::WriteAllText((Join-Path $tplDir 'claude-code-settings.json.example'), (($claudeTpl -join "`n") + "`n"), $enc)
+$tplReadme = @(
+    '# Subagent endpoints (read me first)',
+    '',
+    'The bundled subagent plugins are dispatch shells: they start the bundled',
+    'Codex / Claude Code binaries and relay a task and a result. The model',
+    'endpoint is what makes them work, and it cannot be packaged. Fill in one',
+    'DeepSeek API key (https://platform.deepseek.com/api_keys, billed by token).',
+    '',
+    '1. Copy codex-config.toml.example to %USERPROFILE%\.codex\config.toml',
+    '2. Copy claude-code-settings.json.example to %USERPROFILE%\.claude\settings.json',
+    '3. Replace YOUR_DEEPSEEK_API_KEY in both files with your sk- key.',
+    '4. Restart dsh / the desktop app.',
+    '',
+    'Do NOT use OPENAI_API_KEY / ANTHROPIC_API_KEY instead: dsh 0.2.2 providers',
+    'strip credential-like env vars and treat product native config as',
+    'authoritative. Without a key the rest of dsh still works.'
+)
+[IO.File]::WriteAllText((Join-Path $tplDir 'README.md'), (($tplReadme -join "`n") + "`n"), $enc)
+Info "endpoint templates: $tplDir"
+
 if ($list.Count -gt 0) {
     $pkgSets = @(Get-ChildItem -LiteralPath (Join-Path $root 'apps/desktop/.desktop-build') -Recurse -Filter 'desktop-packages.json' -File -ErrorAction SilentlyContinue)
     if ($pkgSets.Count -eq 0) { Fail 'desktop-packages.json not found - prepare:packages did not run' }
     $set = Get-Content -LiteralPath $pkgSets[-1].FullName -Raw | ConvertFrom-Json
     foreach ($name in $list) {
         $record = @($set.packages | Where-Object { $_.name -eq $name })
-        if ($record.Count -eq 0) { Fail "$name missing from Desktop core package set (third-party npm plugins are not supported)" }
+        if ($record.Count -eq 0) { Fail "$name missing from Desktop core package set (workspace packages from releaseFamily('dsh'); third-party from .selfuse-community tarballs)" }
         Info "OK $name $($record[0].version)"
+    }
+    # Cross-check the installer against versions resolved at build time.
+    if (Test-Path -LiteralPath $reportPath -PathType Leaf) {
+        foreach ($line in ([IO.File]::ReadAllText($reportPath, $enc) -split "`n")) {
+            if (-not $line.Trim()) { continue }
+            $c = $line -split "`t"
+            if ($c.Count -lt 2) { continue }
+            $nm = $c[0]; $expected = $c[1]
+            $record = @($set.packages | Where-Object { $_.name -eq $nm })
+            if ($record.Count -eq 0) { Fail "$nm from version report missing from built package set" }
+            if ([string]$record[0].version -ne $expected) {
+                Fail "$nm version mismatch: build-time check=$expected, installer=$($record[0].version)"
+            }
+            Info "OK version check $nm $expected"
+        }
     }
     if ($EnableExtraBundles) {
         $text = [IO.File]::ReadAllText($tplPath, $enc)
@@ -186,4 +443,4 @@ if ($list.Count -gt 0) {
 }
 
 Info 'DONE. UNSIGNED installer - internal use only, never publish or auto-update.'
-Info 'Note: git working tree is dirty (two patched TS files + .env.windows). Revert them when done.'
+Info 'Note: git working tree is dirty (patched TS files + .env.windows + .selfuse-check/ + .selfuse-community/). Revert them when done.'
