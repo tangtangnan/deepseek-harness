@@ -22,14 +22,29 @@
 #   内容:     deepseek-harness-<version>-win-x64-unsigned.exe（NSIS 安装器，未签名）
 #   可选:     publish_release=true 时额外生成 Draft Release 长期保存
 #
-# 【插件】extra_bundles 是包名清单，逗号/空格/换行分隔，默认两个 subagent。
-#   只支持「本仓库 workspace 里的包」：packages/*/* 或 apps/*。
-#   releaseFamily('dsh') 会把它们打成 tarball（unsigned 走 pack-local-packages.ts，
-#   用的是同一个 family），再补进 prepare-package-set.ts 的 ROOT_PACKAGES 闭包根；
-#   OPTIONAL_BUNDLES 类（本来就在 apps/cli 依赖里）补根也无害。
-#   第三方 npm 插件不在 packedDsh 里，会直接报 "packed inputs omit ..."。
-#   enable_extra_bundles=true 时还会写进 PROFILE_TEMPLATES.web.bundles，装完默认启用；
-#   关掉则只内置不启用，离线机上手动开启会走联网安装，等于用不了。
+# 【插件】两组输入，分开处理：
+#   ① extra_bundles：本仓库 workspace 包（packages/*/* 或 apps/*），默认两个 subagent。
+#      releaseFamily('dsh') 会打成 tarball（unsigned 走 pack-local-packages.ts），
+#      再补进 prepare-package-set.ts 的 ROOT_PACKAGES 闭包根。
+#   ② community_plugins：第三方 npm 插件 spec，默认 dsh-context@0.90.0 与
+#      dsh-guizang-design（裸包名＝每次构建解析 npm latest，不写死版本）。
+#      它们不在 packedDsh 里，不能直接塞 extra_bundles，
+#      否则报 "packed inputs omit ..."。本 workflow 先 npm resolve 出完整依赖闭包，
+#      把每个包下载成 tarball 放到 .selfuse-community/，再把该目录加进
+#      prepare-package-set.ts 的 defaultInputs + ROOT_PACKAGES，和官方包一起内置。
+#      这样 exe 里就是完整离线包，装完即可用，不需要再联网装插件。
+#   enable_extra_bundles=true 时两组名字都会写进 PROFILE_TEMPLATES.web.bundles，
+#   装完默认启用；关掉则只内置不启用，离线机上手动开启会走联网安装，等于用不了。
+#   · 官方 dsh-family 包会被排除在第三方 tarball 之外（避免 duplicate packed package）。
+#   · 两个社区插件各带自己的 engines.dsh 兼容范围，默认用裸包名。
+#   · 【打包阶段检查更新】每次构建都重新查一遍：
+#     Check plugin updates at build time 步骤读 npm latest（社区包）和
+#     源码 package.json（workspace 包），把「本次使用 / npm latest / 来源」
+#     写进构建摘要 + GITHUB_OUTPUT，并用锁定 spec 去下 tarball；
+#     Verify bundled plugins 再核对成品里的版本 == 检查时的版本。
+#     主仓库代码更新到最新后，下次构建自动跟上，不用改任何输入。
+#     升级 dsh 后如不兼容，把 community_plugins 留空即可优雅回退，
+#     也可以在输入里写 dsh-context@0.90.0 这种固定版本（会标注 pinned by input）。
 #
 # 【为什么不需要 .env.windows 手工配置】
 #   不设 DSH_PACKAGING_PRESET 时，构建脚本读 apps/desktop/.env.windows。
@@ -40,7 +55,8 @@
 # 【注意】
 #   · 产物是 unsigned 内部包，禁止对外发布 / 用于自动更新；
 #   · 完整 monorepo 构建 + electron-builder 下载 Electron 可能要 30~90 分钟；
-#   · 两个 subagent 会带进平台二进制，安装包比官方默认更大；
+#   · 两个 subagent 带平台二进制、两个社区插件带 npm 依赖闭包 tarball，
+#     安装包比官方默认更大；
 #   · windows-2022 镜像自带 VSWhere + VS Enterprise 2022（beforeBuild 要编译
 #     installer-ui/window-frame.dll），换成 windows-2025 需自行确认工具链。
 # ═══════════════════════════════════════════════════════════════════════════
@@ -61,9 +77,19 @@ on:
         default: windows-2022
         required: true
       extra_bundles:
-        description: '随安装包内置的官方 bundle 包名，逗号/空格/换行分隔；留空＝只打官方默认内容。仅支持本仓库 workspace 包，第三方 npm 插件不适用'
+        description: '随安装包内置的官方 bundle 包名，逗号/空格/换行分隔；留空＝只打官方默认内容。仅支持本仓库 workspace 包（packages/*/* 或 apps/*）'
         type: string
         default: '@deepseek-ai/dsh-subagent-codex, @deepseek-ai/dsh-subagent-claude-code'
+        required: false
+      community_plugins:
+        description: '第三方 npm 插件 spec（逗号/空格/换行分隔），默认 dsh-context + dsh-guizang-design；留空＝不内置。会连依赖闭包一起打成 tarball 塞进 exe'
+        type: string
+        default: 'dsh-context, dsh-guizang-design'
+        required: false
+      community_dependency_closure:
+        description: '把第三方插件的 npm 依赖闭包也下载并内置（离线安装必需）；关闭则只放插件本体'
+        type: boolean
+        default: true
         required: false
       enable_extra_bundles:
         description: '把 extra_bundles 写进 web profile 模板，装完默认启用；关闭则离线环境无法再手动开启，建议保持 true'
@@ -154,33 +180,222 @@ jobs:
           pnpm install --frozen-lockfile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # 补丁只改两个 TS 数组字面量，不动任何 package.json / lockfile，
-      # 所以 --frozen-lockfile 与 pack-local-packages 的版本校验都不受影响。
-      # 清单通过 env 传入，不拼进表达式，避免 workflow 输入注入 PowerShell。
+      # Check plugin updates at BUILD TIME. The fork's master keeps moving, so
+      # never rely on a hardcoded version. Community plugins are resolved from
+      # npm latest; workspace bundles are read from the checked-out source.
+      # The resolved specs are pinned into a file consumed by the staging step,
+      # so the report, the tarballs and the installer all agree.
+      - name: Check plugin updates at build time
+        id: plugincheck
+        env:
+          SELFUSE_EXTRA: ${{ inputs.extra_bundles }}
+          SELFUSE_COMMUNITY: ${{ inputs.community_plugins }}
+          SELFUSE_SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $enc = [Text.UTF8Encoding]::new($false)
+          $root = $env:GITHUB_WORKSPACE
+          if (-not $root) { $root = (Get-Location).Path }
+          $checkDir = Join-Path $root '.selfuse-check'
+          New-Item -ItemType Directory -Path $checkDir -Force | Out-Null
+          $report = Join-Path $checkDir 'plugin-versions.tsv'
+          $resolved = Join-Path $checkDir 'community-resolved.txt'
+          [IO.File]::WriteAllText($report, '', $enc)
+          [IO.File]::WriteAllText($resolved, '', $enc)
+          function Append-Line($path, $text) {
+            [IO.File]::AppendAllText($path, $text + "`n", [Text.UTF8Encoding]::new($false))
+          }
+          $official = @($env:SELFUSE_EXTRA -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+          $community = @($env:SELFUSE_COMMUNITY -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+
+          # 1) Workspace bundles: version comes from the checked-out source ref.
+          foreach ($name in $official) {
+            if ($name -cnotmatch '^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$') {
+              throw "Invalid official bundle name: $name"
+            }
+            $found = ''
+            foreach ($dir in @('apps','packages')) {
+              $base = Join-Path $root $dir
+              if (-not (Test-Path -LiteralPath $base -PathType Container)) { continue }
+              $pkgs = @(Get-ChildItem -LiteralPath $base -Recurse -Filter 'package.json' -File -ErrorAction SilentlyContinue |
+                        Where-Object { $_.FullName -notmatch '[\\/]node_modules[\\/]' })
+              foreach ($p in $pkgs) {
+                try { $j = Get-Content -LiteralPath $p.FullName -Raw -Encoding UTF8 | ConvertFrom-Json } catch { continue }
+                if ([string]$j.name -eq $name) { $found = [string]$j.version; break }
+              }
+              if ($found) { break }
+            }
+            if (-not $found) { throw "Cannot read source version for workspace bundle $name" }
+            $source = 'source ref ' + $env:SELFUSE_SOURCE_REF
+            Append-Line $report ($name + "`t" + $found + "`t" + $found + "`t" + $source)
+            "checked $name = $found ($source)"
+          }
+
+          # 2) Community plugins: npm latest unless the user pinned a version.
+          foreach ($spec in $community) {
+            if ($spec -cnotmatch '^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(?:@[0-9A-Za-z][0-9A-Za-z.+_-]*)?$') {
+              throw "Invalid community plugin spec: $spec"
+            }
+            $name = $spec; $pinned = ''
+            if ($spec -match '^(@[^/]+/[^@]+|[^@]+)@(.+)$') { $name = $Matches[1]; $pinned = $Matches[2] }
+            $latest = (& npm view $name version).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $latest) { throw "Could not read npm latest for $name" }
+            if ($pinned) { $used = $pinned; $source = 'pinned by input' }
+            else { $used = $latest; $source = 'npm latest' }
+            Append-Line $report ($name + "`t" + $used + "`t" + $latest + "`t" + $source)
+            Append-Line $resolved ($name + '@' + $used)
+            "checked $name = $used (npm latest $latest, $source)"
+          }
+          $body = [IO.File]::ReadAllText($report, $enc).TrimEnd()
+          if ($body) {
+            "report<<DSH_PLUGIN_TABLE_EOF`n$body`nDSH_PLUGIN_TABLE_EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "### Plugin versions checked at build time" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "| Plugin | Used | npm latest | Source |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "|---|---|---|---|" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            foreach ($line in ($body -split "`n")) {
+              if (-not $line.Trim()) { continue }
+              $c = $line -split "`t"
+              "| ``$($c[0])`` | ``$($c[1])`` | ``$($c[2])`` | $($c[3]) |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            }
+          }
+
+      # Third-party npm plugins: resolve their dependency closure into tarballs first.
+      # This runs BEFORE the build because prepare:packages wipes its staging dir.
+      # npm --package-lock-only + --ignore-scripts never runs Playwright's browser
+      # download or any plugin lifecycle script on the runner.
+      - name: Stage third-party community plugins
+        if: ${{ inputs.community_plugins != '' }}
+        env:
+          SELFUSE_COMMUNITY: ${{ inputs.community_plugins }}
+          SELFUSE_CLOSURE: ${{ inputs.community_dependency_closure }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          if (-not $root) { $root = (Get-Location).Path }
+          $specs = @($env:SELFUSE_COMMUNITY -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+          if ($specs.Count -eq 0) { throw 'community_plugins resolved to an empty list' }
+          $specPattern = '^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*(?:@[0-9A-Za-z][0-9A-Za-z.+_-]*)?$'
+          foreach ($s in $specs) {
+            if ($s -cnotmatch $specPattern) { throw "Invalid community plugin spec: $s" }
+          }
+          # Use the versions pinned by the build-time check step so the tarballs,
+          # the version report and the installer are all consistent. Fall back to
+          # the raw input only if the check step did not run.
+          $resolvedFile = Join-Path $root '.selfuse-check/community-resolved.txt'
+          if (Test-Path -LiteralPath $resolvedFile -PathType Leaf) {
+            $pinned = @([IO.File]::ReadAllText($resolvedFile, [Text.UTF8Encoding]::new($false)) -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+            if ($pinned.Count -gt 0) {
+              "using build-time checked specs: $($pinned -join ', ')"
+              $specs = $pinned
+            }
+          }
+          $names = @($specs | ForEach-Object {
+            if ($_ -match '^(@[^/]+/[^@]+)(?:@.+)?$') { $Matches[1] }
+            elseif ($_ -match '^([^@]+)(?:@.+)?$') { $Matches[1] }
+            else { throw "Cannot parse package name from: $_" }
+          })
+          $outDir = Join-Path $root '.selfuse-community'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          Get-ChildItem -LiteralPath $outDir -File | Remove-Item -Force
+          # packedPackages() only scans *.tgz; names.txt is consumed by the patch step.
+          [IO.File]::WriteAllText((Join-Path $outDir 'community-names.txt'), ($names -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+
+          $lockDir = Join-Path $env:RUNNER_TEMP 'selfuse-community-lock'
+          New-Item -ItemType Directory -Path $lockDir -Force | Out-Null
+          @{ name='selfuse-community-lock'; version='1.0.0'; private=$true } | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath (Join-Path $lockDir 'package.json') -Encoding ascii
+          $npmArgs = @('install','--package-lock-only','--legacy-peer-deps','--ignore-scripts','--no-audit','--no-fund','--prefix',$lockDir) + $specs
+          "resolving closure: npm $($npmArgs -join ' ')"
+          & npm @npmArgs
+          if ($LASTEXITCODE -ne 0) { throw 'npm could not resolve the community plugin dependency closure' }
+
+          $lockFile = Join-Path $lockDir 'package-lock.json'
+          if (-not (Test-Path -LiteralPath $lockFile -PathType Leaf)) { throw 'package-lock.json was not generated' }
+          $lock = [IO.File]::ReadAllText($lockFile, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+          $seen = @{}
+          $targets = New-Object System.Collections.Generic.List[object]
+          if ($null -ne $lock.packages) {
+            foreach ($prop in $lock.packages.PSObject.Properties) {
+              $key = [string]$prop.Name
+              $idx = $key.LastIndexOf('node_modules/')
+              if ($idx -lt 0) { continue }
+              $pkgName = $key.Substring($idx + 'node_modules/'.Length)
+              $version = [string]$prop.Value.version
+              $url = [string]$prop.Value.resolved
+              if (-not $pkgName -or -not $version -or -not $url) { continue }
+              # dsh-family packages are already tarballed by release:pack; skip them.
+              if ($pkgName.StartsWith('@deepseek-ai/')) { continue }
+              if ($seen.ContainsKey($pkgName)) { continue }
+              $seen[$pkgName] = $true
+              $targets.Add([pscustomobject]@{ Name=$pkgName; Version=$version; Url=$url })
+            }
+          }
+          foreach ($n in $names) {
+            if (-not $seen.ContainsKey($n)) {
+              $v = (& npm view "$n" version).Trim()
+              if ($LASTEXITCODE -ne 0 -or -not $v) { throw "npm view failed for $n" }
+              $url = (& npm view "$n@$v" dist.tarball).Trim()
+              if ($LASTEXITCODE -ne 0 -or -not $url) { throw "npm view tarball failed for $n" }
+              $targets.Add([pscustomobject]@{ Name=$n; Version=$v; Url=$url })
+              $seen[$n] = $true
+            }
+          }
+          if ($env:SELFUSE_CLOSURE -ne 'true') {
+            $targets = @($targets | Where-Object { $names -contains $_.Name })
+          }
+          foreach ($t in $targets) {
+            $safe = ($t.Name -replace '[^A-Za-z0-9._-]','-') + '-' + ($t.Version -replace '[^A-Za-z0-9._-]','-') + '.tgz'
+            $dest = Join-Path $outDir $safe
+            $ok = $false
+            for ($attempt = 1; $attempt -le 3 -and -not $ok; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $t.Url -OutFile $dest -UseBasicParsing -TimeoutSec 120
+                $ok = $true
+              } catch {
+                "download retry $attempt for $($t.Name)@$($t.Version): $($_.Exception.Message)"
+              }
+            }
+            if (-not $ok) { throw "failed to download $($t.Name)@$($t.Version) from $($t.Url)" }
+          }
+          $tgz = @(Get-ChildItem -LiteralPath $outDir -Filter '*.tgz' -File)
+          if ($tgz.Count -eq 0) { throw 'no community tarballs staged' }
+          "staged $($tgz.Count) tarball(s) in $outDir"
+          $names | ForEach-Object { "  plugin: $_" }
+
+      # Patches only mutate TS array literals; no package.json / lockfile is touched,
+      # so --frozen-lockfile and pack-local-packages version checks stay valid.
+      # All inputs come from env, never interpolated into PowerShell code.
       - name: Bundle extra official plugins
-        if: ${{ inputs.extra_bundles != '' }}
+        if: ${{ inputs.extra_bundles != '' || inputs.community_plugins != '' }}
         env:
           DSH_EXTRA_BUNDLES: ${{ inputs.extra_bundles }}
           DSH_ENABLE_BUNDLES: ${{ inputs.enable_extra_bundles }}
         run: |
           $ErrorActionPreference = 'Stop'
           $enc = [Text.UTF8Encoding]::new($false)
-          $list = @($env:DSH_EXTRA_BUNDLES -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
-          if ($list.Count -eq 0) { throw 'extra_bundles resolved to an empty list' }
+          $root = $env:GITHUB_WORKSPACE
+          if (-not $root) { $root = (Get-Location).Path }
+          $official = @($env:DSH_EXTRA_BUNDLES -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+          $community = @()
+          $namesFile = Join-Path $root '.selfuse-community/community-names.txt'
+          if (Test-Path -LiteralPath $namesFile) {
+            $community = @([IO.File]::ReadAllText($namesFile, $enc) -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+          }
+          $list = @($official + $community | Select-Object -Unique)
+          if ($list.Count -eq 0) { throw 'no bundles requested' }
           foreach ($name in $list) {
             if ($name -cnotmatch '^(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*$') {
-              throw "Invalid npm package name in extra_bundles: $name"
+              throw "Invalid npm package name: $name"
             }
           }
           "requested bundles: $($list -join ', ')"
 
           # [IO.File] uses the .NET process CWD, not necessarily PowerShell Set-Location.
-          $root = $env:GITHUB_WORKSPACE
-          if (-not $root) { $root = (Get-Location).Path }
-
-          # 1) Desktop runtime dependency closure roots
           $setPath = Join-Path $root 'apps/desktop/scripts/prepare-package-set.ts'
           $setText = [IO.File]::ReadAllText($setPath, $enc)
+          $setDirty = $false
+
+          # 1) Desktop runtime dependency closure roots
           $m = [regex]::Match($setText, '(const ROOT_PACKAGES\s*=\s*\[)([^\]]*)(\]\s*as const)')
           if (-not $m.Success) { throw "Unexpected $setPath layout - check ROOT_PACKAGES" }
           $inner = $m.Groups[2].Value
@@ -188,11 +403,35 @@ jobs:
           if ($add.Count -gt 0) {
             $newInner = $inner.TrimEnd().TrimEnd(',') + ', ' + (($add | ForEach-Object { "'" + $_ + "'" }) -join ', ')
             $setText = $setText.Substring(0, $m.Groups[2].Index) + $newInner + $setText.Substring($m.Groups[2].Index + $m.Groups[2].Length)
-            [IO.File]::WriteAllText($setPath, $setText, $enc)
-            "patched: $setPath (+$($add.Count) root(s))"
+            $setDirty = $true
+            "patched ROOT_PACKAGES (+$($add.Count))"
           } else { "already in ROOT_PACKAGES: $setPath" }
 
-          # 2) web profile template (auto-enable after install)
+          # 2) Make prepare:packages see the staged third-party tarballs.
+          if ($community.Count -gt 0) {
+            $di = [regex]::Match($setText, '(const defaultInputs\s*=\s*\[)([^\]]*)(\])')
+            if (-not $di.Success) { throw "Unexpected $setPath layout - check defaultInputs" }
+            if ($di.Groups[2].Value -notmatch '\.selfuse-community') {
+              $diInner = $di.Groups[2].Value.TrimEnd().TrimEnd(',') + ", join(REPOSITORY_ROOT, '.selfuse-community')"
+              $setText = $setText.Substring(0, $di.Groups[2].Index) + $diInner + $setText.Substring($di.Groups[2].Index + $di.Groups[2].Length)
+              $setDirty = $true
+              'patched defaultInputs (+ .selfuse-community)'
+            } else { 'defaultInputs already includes .selfuse-community' }
+          }
+
+          # 3) Official tarballs are scanned first. If a third-party tarball has
+          # the same name, skip it instead of aborting the whole build.
+          $dupNeedle = 'if (available.has(name)) throw new Error(`desktop package set: duplicate packed package ${name}`)'
+          if ($setText.Contains($dupNeedle)) {
+            $setText = $setText.Replace($dupNeedle, 'if (available.has(name)) continue')
+            $setDirty = $true
+            'patched duplicate-package guard to skip duplicates'
+          } else {
+            'NOTE: duplicate-package guard not found; upstream layout changed, keeping original'
+          }
+          if ($setDirty) { [IO.File]::WriteAllText($setPath, $setText, $enc) }
+
+          # 4) web profile template (auto-enable after install)
           if ($env:DSH_ENABLE_BUNDLES -eq 'true') {
             $tplPath = Join-Path $root 'packages/util/official-bundles/src/bundles.ts'
             $tplText = [IO.File]::ReadAllText($tplPath, $enc)
@@ -264,8 +503,8 @@ jobs:
           pnpm @pnpmArgs
           if ($LASTEXITCODE -ne 0) { throw "packaging failed; see apps/desktop/.desktop-build/packaging-runs/" }
 
-      - name: Verify bundled official plugins
-        if: ${{ inputs.extra_bundles != '' }}
+      - name: Verify bundled plugins
+        if: ${{ inputs.extra_bundles != '' || inputs.community_plugins != '' }}
         env:
           DSH_EXTRA_BUNDLES: ${{ inputs.extra_bundles }}
           DSH_ENABLE_BUNDLES: ${{ inputs.enable_extra_bundles }}
@@ -277,13 +516,38 @@ jobs:
           $files = @(Get-ChildItem -LiteralPath $buildDir -Recurse -Filter 'desktop-packages.json' -File -ErrorAction SilentlyContinue)
           if ($files.Count -eq 0) { throw 'desktop-packages.json not found - prepare:packages did not run' }
           $set = Get-Content -LiteralPath $files[-1].FullName -Raw | ConvertFrom-Json
-          $list = @($env:DSH_EXTRA_BUNDLES -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+          $official = @($env:DSH_EXTRA_BUNDLES -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+          $community = @()
+          $namesFile = Join-Path $root '.selfuse-community/community-names.txt'
+          if (Test-Path -LiteralPath $namesFile) {
+            $community = @([IO.File]::ReadAllText($namesFile) -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+          }
+          $list = @($official + $community | Select-Object -Unique)
           foreach ($name in $list) {
             $record = @($set.packages | Where-Object { $_.name -eq $name })
             if ($record.Count -eq 0) {
-              throw "$name is missing from the Desktop core package set. Only workspace packages packed by releaseFamily('dsh') can be bundled; third-party npm plugins need source changes."
+              throw "$name is missing from the Desktop core package set. Workspace packages come from releaseFamily('dsh'); third-party plugins are staged in .selfuse-community before the build."
             }
             "OK $name $($record[0].version)"
+          }
+          # Verify the built installer actually carries the versions checked at
+          # build time (guards against stale tarballs / source drift).
+          $report = Join-Path $root '.selfuse-check/plugin-versions.tsv'
+          if (Test-Path -LiteralPath $report -PathType Leaf) {
+            foreach ($line in ([IO.File]::ReadAllText($report) -split "`n")) {
+              if (-not $line.Trim()) { continue }
+              $c = $line -split "`t"
+              if ($c.Count -lt 2) { continue }
+              $nm = $c[0]; $expected = $c[1]
+              $record = @($set.packages | Where-Object { $_.name -eq $nm })
+              if ($record.Count -eq 0) { throw "$nm from version report is missing from the built package set" }
+              if ([string]$record[0].version -ne $expected) {
+                throw "$nm version mismatch: build-time check=$expected, installer=$($record[0].version)"
+              }
+              "OK version check $nm $expected"
+            }
+          } else {
+            'NOTE: no build-time version report found; skipped version cross-check'
           }
           if ($env:DSH_ENABLE_BUNDLES -eq 'true') {
             $tpl = Join-Path $root 'packages/util/official-bundles/src/bundles.ts'
@@ -299,10 +563,82 @@ jobs:
             'OK web profile template lists every requested bundle'
           }
 
+      # The two subagent plugins are dispatch shells only: they need a model
+      # endpoint at runtime. Ship DeepSeek's official config templates next to
+      # the installer so a single API key makes them usable in mainland China.
+      # No key is embedded - only placeholders.
+      - name: Generate subagent endpoint templates
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:GITHUB_WORKSPACE
+          if (-not $root) { $root = (Get-Location).Path }
+          $dir = Join-Path $root 'release/subagent-endpoints'
+          New-Item -ItemType Directory -Path $dir -Force | Out-Null
+          $enc = [Text.UTF8Encoding]::new($false)
+
+          $codex = @(
+            '# Copy to: %USERPROFILE%\.codex\config.toml',
+            '# Replace YOUR_DEEPSEEK_API_KEY with a key from https://platform.deepseek.com/api_keys',
+            '# DeepSeek officially supports Codex over the Responses API.',
+            'model = "deepseek-flash"',
+            'model_provider = "deepseek"',
+            'preferred_auth_method = "apikey"',
+            'forced_login_method = "api"',
+            'model_reasoning_effort = "high"',
+            '',
+            '[model_providers.deepseek]',
+            'name = "deepseek"',
+            'base_url = "https://api.deepseek.com/"',
+            'wire_api = "responses"',
+            'experimental_bearer_token = "YOUR_DEEPSEEK_API_KEY"'
+          )
+          [IO.File]::WriteAllText((Join-Path $dir 'codex-config.toml.example'), (($codex -join "`n") + "`n"), $enc)
+
+          $claude = @(
+            '{',
+            '  "env": {',
+            '    "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",',
+            '    "ANTHROPIC_AUTH_TOKEN": "YOUR_DEEPSEEK_API_KEY",',
+            '    "ANTHROPIC_MODEL": "deepseek-flash[1m]",',
+            '    "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-flash[1m]",',
+            '    "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash[1m]",',
+            '    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash",',
+            '    "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-flash"',
+            '  }',
+            '}'
+          )
+          [IO.File]::WriteAllText((Join-Path $dir 'claude-code-settings.json.example'), (($claude -join "`n") + "`n"), $enc)
+
+          $readme = @(
+            '# Subagent endpoints (read me first)',
+            '',
+            'The bundled subagent plugins are dispatch shells: they start the',
+            'bundled Codex / Claude Code binaries and relay a task and a result.',
+            'They have no model of their own. The model endpoint is what makes',
+            'them work, and it cannot be packaged. Fill in one DeepSeek API key.',
+            '',
+            '1. Create a key at https://platform.deepseek.com/api_keys (billed by token).',
+            '2. Copy codex-config.toml.example to %USERPROFILE%\.codex\config.toml',
+            '3. Copy claude-code-settings.json.example to %USERPROFILE%\.claude\settings.json',
+            '4. Replace YOUR_DEEPSEEK_API_KEY in both files with your sk- key.',
+            '5. Restart dsh / the desktop app.',
+            '',
+            'Do NOT set OPENAI_API_KEY or ANTHROPIC_API_KEY instead: dsh 0.2.2',
+            'providers strip credential-like environment variables and treat the',
+            'product native config as authoritative. The key must live in those',
+            'two files. DeepSeek endpoints are reachable in mainland China and',
+            'need no OpenAI / Anthropic account. Without a key the rest of dsh',
+            'still works; only subagent delegation fails.'
+          )
+          [IO.File]::WriteAllText((Join-Path $dir 'README.md'), (($readme -join "`n") + "`n"), $enc)
+
+          Get-ChildItem -LiteralPath $dir -File | ForEach-Object { "template: $($_.Name) $($_.Length) bytes" }
+
       - name: Verify installer artifact
         id: artifact
         env:
           SELFUSE_BUNDLES: ${{ inputs.extra_bundles }}
+          SELFUSE_COMMUNITY: ${{ inputs.community_plugins }}
           SELFUSE_ENABLE: ${{ inputs.enable_extra_bundles }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -326,9 +662,21 @@ jobs:
           "### Self-use Windows installer (UNSIGNED)" >> $env:GITHUB_STEP_SUMMARY
           "" >> $env:GITHUB_STEP_SUMMARY
           "- Output dir: $out" >> $env:GITHUB_STEP_SUMMARY
-          "- Bundled plugins: $env:SELFUSE_BUNDLES" >> $env:GITHUB_STEP_SUMMARY
+          "- Bundled official plugins: $env:SELFUSE_BUNDLES" >> $env:GITHUB_STEP_SUMMARY
+          "- Bundled community plugins: $env:SELFUSE_COMMUNITY" >> $env:GITHUB_STEP_SUMMARY
           "- Auto-enabled: $env:SELFUSE_ENABLE" >> $env:GITHUB_STEP_SUMMARY
           "- INTERNAL USE ONLY: unsigned, never publish or auto-update" >> $env:GITHUB_STEP_SUMMARY
+          $report = Join-Path $root '.selfuse-check/plugin-versions.tsv'
+          if (Test-Path -LiteralPath $report -PathType Leaf) {
+            "" >> $env:GITHUB_STEP_SUMMARY
+            "### Versions actually bundled (checked at build time)" >> $env:GITHUB_STEP_SUMMARY
+            "" >> $env:GITHUB_STEP_SUMMARY
+            foreach ($line in ([IO.File]::ReadAllText($report) -split "`n")) {
+              if (-not $line.Trim()) { continue }
+              $c = $line -split "`t"
+              "- $($c[0]) : $($c[1]) (npm latest $($c[2]), $($c[3]))" >> $env:GITHUB_STEP_SUMMARY
+            }
+          }
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
@@ -361,8 +709,15 @@ jobs:
 
             - 源码 ref：`${{ inputs.source_ref }}`
             - 内置官方插件：`${{ inputs.extra_bundles }}`
+            - 内置第三方插件：`${{ inputs.community_plugins }}`（含 npm 依赖闭包，离线可用）
             - 默认启用：`${{ inputs.enable_extra_bundles }}`
             - 构建方式：GitHub 托管 `${{ inputs.runner }}`，无自建 runner / 无机器 preset / 无签名
+
+            打包阶段插件版本检查（每次构建重新查，不写死）：
+
+            ```
+            ${{ steps.plugincheck.outputs.report }}
+            ```
 
             与官方 `windows-package.yml` 产物无任何关系，不要用于发布或自动更新。
           files: release/*
