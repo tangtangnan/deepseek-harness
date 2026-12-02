@@ -137,7 +137,8 @@ jobs:
         run: |
           set -uo pipefail
           # 兼容模式强制锁到 0.2.1-rc.2。放 shell 里判断，避免 boolean 类型的
-          # workflow_dispatch input 在 ${{ }} 表达式里被当字符串 'false'（truthy）。
+          # workflow_dispatch 的 boolean input 在 shell 里是字符串 'false'（truthy），
+          # 所以用环境变量判断，不能只写 if [ "$COMPAT_LEGACY" ]。
           if [ "$COMPAT_LEGACY" = "true" ]; then
             DSH_VERSION="0.2.1-rc.2"
             export DSH_VERSION
