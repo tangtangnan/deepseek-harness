@@ -139,8 +139,7 @@ if [ -f "$PNPM" ]; then
     *) wn "pnpm $PV（包的内置版本是 11.x；12.x 含平台相关 exe，跨架构不可用）" ;;
   esac
 else
-  wn "未内置 pnpm —— dsh plugin / 离线装插件不可用（其余功能正常）"
-  info "补装办法见包内 说明.md「离线安装插件」一节"
+  info "本包未内置 pnpm（兼容模式 / 精简构建）—— dsh plugin 不可用，Web UI 主体不受影响"
 fi
 
 # ── ⑥ 插件树 / 数据目录 / 启动器 ──────────────────────────────────────────
@@ -160,19 +159,38 @@ if [ -d "$DSH_HOME_DIR/profiles" ]; then
 else
   wn "$DSH_HOME_DIR/profiles 不存在（首次 dsh web 时会创建；离线环境将无法拉取 bundle）"
 fi
-# ── ⑥-b 默认预装的两个 subagent 插件 ─────────────────────────────────────
-say "⑥-b 默认 subagent 插件"
+# ── ⑥-b 默认预装的四个插件（两个官方 subagent + 两个社区插件）──────────────
+# 兼容模式（--legacy / --no-extra-plugins / --slim）本来就不带插件，
+# 按「包内实际有没有」判断要不要检查，别对预期行为刷一堆警告。
+# 社区插件是尽力而为：构建时兼容性/网络失败会被跳过，这里只提示不判失败。
+say "⑥-b 默认插件（官方 2 + 社区 2）"
+EXPECT_PLUGINS=0
+for _d in "$DSH_HOME_DIR/profiles/web" "$PREFIX/home-template/profiles/web"; do
+  if [ -f "$_d/node_modules/@deepseek-ai/dsh-subagent-codex/package.json" ] \
+     || [ -f "$_d/node_modules/dsh-context/package.json" ]; then
+    EXPECT_PLUGINS=1; break
+  fi
+done
+if [ "$EXPECT_PLUGINS" = "0" ]; then
+  info "本包未预装插件（兼容模式 / --no-extra-plugins / --slim），跳过该项"
+else
 WEB_PROFILE="$DSH_HOME_DIR/profiles/web"
 if [ ! -f "$WEB_PROFILE/package.json" ] && [ -f "$PREFIX/home-template/profiles/web/package.json" ]; then
   wn "$DSH_HOME_DIR/profiles/web 还没部署，改查包内 home-template"
   WEB_PROFILE="$PREFIX/home-template/profiles/web"
 fi
-for p in "@deepseek-ai/dsh-subagent-codex" "@deepseek-ai/dsh-subagent-claude-code"; do
+for p in "@deepseek-ai/dsh-subagent-codex" "@deepseek-ai/dsh-subagent-claude-code" \
+         "dsh-context" "dsh-guizang-design"; do
   if [ -f "$WEB_PROFILE/node_modules/$p/package.json" ]; then
     PV="$(grep -m1 '"version"' "$WEB_PROFILE/node_modules/$p/package.json" | sed 's/.*: *"//;s/".*//')"
     ok "$p（$PV）已落地"
   else
-    wn "$p 未预装（本包可能是 --slim / --no-extra-plugins 构建的）"
+    case "$p" in
+      dsh-context|dsh-guizang-design)
+        wn "$p 未预装（社区插件可能在构建时被跳过，看 .MANIFEST.txt 的 plugins 行）" ;;
+      *)
+        wn "$p 未预装（本包可能是 --slim / --no-extra-plugins 构建的）" ;;
+    esac
   fi
 done
 if [ -f "$WEB_PROFILE/package.json" ] && [ -x "$NODE" ]; then
@@ -188,9 +206,41 @@ if [ -f "$WEB_PROFILE/package.json" ] && [ -x "$NODE" ]; then
     }
     process.stdout.write(out.join("; "));
   ' "$WEB_PROFILE/package.json" \
-     "@deepseek-ai/dsh-subagent-codex" "@deepseek-ai/dsh-subagent-claude-code" 2>/dev/null)"
-  [ -z "$MISS" ] && ok "profile 清单：dependencies + bundles 两项齐全" \
-                 || wn "profile 清单不全：$MISS（dsh 可能不会加载插件）"
+     "@deepseek-ai/dsh-subagent-codex" "@deepseek-ai/dsh-subagent-claude-code" \
+     "dsh-context" "dsh-guizang-design" 2>/dev/null)"
+  [ -z "$MISS" ] && ok "profile 清单：dependencies + bundles 四项齐全" \
+                 || wn "profile 清单不全：$MISS（dsh 可能不会加载对应插件）"
+fi
+fi  # EXPECT_PLUGINS
+
+# ── ⑥-c 两个 subagent 的端点模板 ──────────────────────────────────────────
+# 插件只是调度壳，端点配置才是让它们真正能用的前提。这里只确认模板随包
+# 落地，不检查 ~/.codex/config.toml 是否填了 Key（属于用户私密配置）。
+say "⑥-c subagent 端点模板"
+for t in codex-config.toml.example claude-code-settings.json.example README.md; do
+  if [ -f "$PREFIX/subagent-endpoints/$t" ]; then
+    ok "端点模板 $t 已随包落地"
+  else
+    wn "缺少端点模板 $t —— 两个 subagent 将无法配置 DeepSeek 端点"
+  fi
+done
+if [ -f "$HOME/.codex/config.toml" ] && grep -q 'api.deepseek.com' "$HOME/.codex/config.toml" 2>/dev/null; then
+  if grep -q 'YOUR_DEEPSEEK_API_KEY' "$HOME/.codex/config.toml" 2>/dev/null; then
+    wn "~/.codex/config.toml 还是占位符 Key，Codex 子代理会 401"
+  else
+    ok "Codex 已指向 DeepSeek 端点（Key 已填）"
+  fi
+else
+  info "Codex 端点未配置：按 $PREFIX/subagent-endpoints/README.md 填 Key"
+fi
+if [ -f "$HOME/.claude/settings.json" ] && grep -q 'api.deepseek.com' "$HOME/.claude/settings.json" 2>/dev/null; then
+  if grep -q 'YOUR_DEEPSEEK_API_KEY' "$HOME/.claude/settings.json" 2>/dev/null; then
+    wn "~/.claude/settings.json 还是占位符 Key，Claude Code 子代理会 401"
+  else
+    ok "Claude Code 已指向 DeepSeek 端点（Key 已填）"
+  fi
+else
+  info "Claude Code 端点未配置：按 $PREFIX/subagent-endpoints/README.md 填 Key"
 fi
 
 if [ -x "$HOME/.local/bin/dsh" ]; then

@@ -18,9 +18,18 @@
 #   bash build-offline.sh                  # 按当前机器架构构建，版本自动取 npm 最新版
 #   bash build-offline.sh --arch arm64     # 显式指定（不匹配会直接中止）
 #   bash build-offline.sh --print-version  # 只打印自动解析到的 dsh 版本（不构建）
+#   bash build-offline.sh --print-plugins   # 只打印「打包阶段插件更新检查」表（不构建）
+#                                          # 每行：包名<TAB>本次使用<TAB>npm latest<TAB>版本来源
 #   bash build-offline.sh --version 0.2.1-rc.2   # 手动锁定版本（不再自动更新）
 #   bash build-offline.sh --dist-tag next        # 自动取 next 标签（默认 latest）
-#   bash build-offline.sh --no-extra-plugins     # 不预装两个 subagent 插件
+#   bash build-offline.sh --no-extra-plugins     # 不预装任何插件（官方 + 社区都关）
+#   bash build-offline.sh --no-community-plugins # 只不预装两个社区插件
+#   bash build-offline.sh --community-plugins "dsh-context dsh-guizang-design"
+#                                               # 自定义社区插件清单（默认就是这两个）
+#   bash build-offline.sh --no-pnpm              # 不内置 pnpm（旧包结构）
+#   bash build-offline.sh --legacy               # 一键复刻 0.2.1-rc.2 旧包结构：
+#                                               #   锁版本 0.2.1-rc.2（Node 自动回 v22）
+#                                               #   + 不内置 pnpm + 不预装任何插件
 #   bash build-offline.sh --slim           # 不预装任何 profile 插件（包小 ~300MB，
 #                                          # 但离线机每次启动会尝试联网拉插件后跳过）
 #
@@ -28,12 +37,29 @@
 #   @deepseek-ai/dsh 的 dist-tags.latest，永远打当前最新版，不再写死 rc.2。
 #   要复现旧包就显式 --version <版本号>；要追预发布用 --dist-tag next / alpha。
 #
+# 【默认预装的四个插件】两个官方 subagent + 两个社区插件：
+#   @deepseek-ai/dsh-subagent-codex          与 dsh 同 monorepo 锁步发版，版本对齐 DSH_VERSION
+#   @deepseek-ai/dsh-subagent-claude-code    同上
+#   dsh-context                              第三方 npm 插件，按自己的 npm latest 解析
+#   dsh-guizang-design（歸藏设计）             第三方 npm 插件，按自己的 npm latest 解析
+#   社区插件不与 dsh 版本对齐；想锁定就写 dsh-context@0.90.0 这样的带版本 spec。
+#
+# 【打包阶段检查更新】每次构建都重新解析四个插件的版本，不读缓存、不写死：
+#   · 官方 subagent：版本 = 本次 DSH_VERSION；检查该版本在 registry 是否存在。
+#   · 社区插件    ：版本 = 自己的 npm dist-tags.latest。
+#   想看结果：--print-plugins（CI resolve job 也会调用，写进构建摘要）。
+#   MANIFEST 的 plugin_versions 一行记录「本次使用版本 / registry 可用版本」。
+#
 # 环境变量：
 #   DSH_VERSION=auto|latest|next|0.2.2-rc.1   默认 auto
 #   DSH_DIST_TAG=latest|next|alpha             auto 时读取哪个 dist-tag
-#   EXTRA_PLUGINS="<空格分隔的包名>"            默认预装的两个 subagent 插件；设为空可关闭
-#   DSH_PLUGIN_VERSION=0.2.2-rc.1             强制插件版本（默认与 dsh 同版本）
+#   SUBAGENT_PLUGINS="<空格分隔>"              两个官方 subagent；设为空可关闭
+#   COMMUNITY_PLUGINS="<空格分隔>"             两个社区插件；设为空可关闭
+#   EXTRA_PLUGINS="<空格分隔>"                 显式给出时完全接管插件清单（不再追加社区插件）
+#   DSH_PLUGIN_VERSION=0.2.2-rc.1             强制「官方插件」版本（对社区插件无效）
 #   PLUGIN_STRICT=1                           插件装不上就中止构建（设 0 则只告警）
+#   PNPM_BUNDLE=1|0                          是否内置 pnpm（--legacy / --no-pnpm 会置 0）
+#   LEGACY_VERSION=0.2.1-rc.2                --legacy 默认锁定到的版本
 #   NODE_RUNTIME_VER=v22.22.0       内置 Node 版本基准；不够时自动升到 dsh 要求的版本
 #   NODE_RUNTIME_AUTO=1              按目标 dsh 的 engines.node 自动选 Node（0=完全手动）
 #   NPM_REGISTRY / NPM_REGISTRY_FALLBACK
@@ -49,14 +75,25 @@ NPM_REGISTRY="${NPM_REGISTRY:-https://registry.npmmirror.com}"
 NPM_REGISTRY_FALLBACK="${NPM_REGISTRY_FALLBACK:-https://registry.npmjs.org}"
 NODE_MIRROR="${NODE_MIRROR:-https://npmmirror.com/mirrors/node}"
 
-# 默认随包预装的两个官方 subagent 插件。
-# 注意：这两个包与 dsh 同一个 monorepo 锁步发版，但它们的 npm `latest` 标签
-# 长期停在 0.0.1-rc.1。直接 `dsh plugin add <包名>` 会装到不兼容的旧版，
-# 所以下面 ④-b 会把版本对齐到本次的 DSH_VERSION。
-DEFAULT_EXTRA_PLUGINS="@deepseek-ai/dsh-subagent-codex @deepseek-ai/dsh-subagent-claude-code"
-EXTRA_PLUGINS="${EXTRA_PLUGINS-$DEFAULT_EXTRA_PLUGINS}"
+# 默认随包预装的插件分两组，版本策略完全不同：
+#   ① 官方 subagent：与 dsh 同 monorepo 锁步发版，npm `latest` 长期停在
+#      0.0.1-rc.1，裸装会不兼容，所以 ④-b 会把版本对齐到本次 DSH_VERSION。
+#   ② 社区插件：独立发版（dsh-context 0.90.x / dsh-guizang-design 0.1.x），
+#      有自己的 engines.dsh 兼容范围，必须按自己的 npm `latest` 解析，
+#      绝不能套用 DSH_VERSION（那会拼出不存在的 dsh-context@0.2.2-rc.5）。
+DEFAULT_SUBAGENT_PLUGINS="@deepseek-ai/dsh-subagent-codex @deepseek-ai/dsh-subagent-claude-code"
+DEFAULT_COMMUNITY_PLUGINS="dsh-context dsh-guizang-design"
+SUBAGENT_PLUGINS="${SUBAGENT_PLUGINS-$DEFAULT_SUBAGENT_PLUGINS}"
+COMMUNITY_PLUGINS="${COMMUNITY_PLUGINS-$DEFAULT_COMMUNITY_PLUGINS}"
+# EXTRA_PLUGINS 保留旧用法：一旦显式给出（环境变量或 --extra-plugins），
+# 就完全接管最终清单，不再自动追加社区插件。
+EXTRA_PLUGINS_EXPLICIT=0
+if [ "${EXTRA_PLUGINS+x}" = "x" ]; then EXTRA_PLUGINS_EXPLICIT=1; fi
+EXTRA_PLUGINS="${EXTRA_PLUGINS-$SUBAGENT_PLUGINS}"
 DSH_PLUGIN_VERSION="${DSH_PLUGIN_VERSION:-}"
 PLUGIN_STRICT="${PLUGIN_STRICT:-1}"
+PNPM_BUNDLE="${PNPM_BUNDLE:-1}"
+LEGACY_VERSION="${LEGACY_VERSION:-0.2.1-rc.2}"
 
 KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="${WORK:-$KIT_DIR/build}"
@@ -65,6 +102,8 @@ OUT="${OUT:-$KIT_DIR/release}"
 ARCH_INPUT="auto"
 SLIM=0
 PRINT_VERSION=0
+PRINT_PLUGINS=0
+LEGACY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --arch)        ARCH_INPUT="$2"; shift 2 ;;
@@ -74,14 +113,37 @@ while [ $# -gt 0 ]; do
     --work)        WORK="$2"; shift 2 ;;
     --out)         OUT="$2"; shift 2 ;;
     --slim)        SLIM=1; shift ;;
-    --no-extra-plugins) EXTRA_PLUGINS=""; shift ;;
-    --extra-plugins)    EXTRA_PLUGINS="$2"; shift 2 ;;
+    --no-pnpm)     PNPM_BUNDLE=0; shift ;;
+    --legacy)      LEGACY=1; shift ;;
+    --no-extra-plugins)     EXTRA_PLUGINS=""; EXTRA_PLUGINS_EXPLICIT=1; COMMUNITY_PLUGINS=""; shift ;;
+    --no-community-plugins) COMMUNITY_PLUGINS=""; shift ;;
+    --community-plugins)    COMMUNITY_PLUGINS="$2"; shift 2 ;;
+    --extra-plugins)        EXTRA_PLUGINS="$2"; EXTRA_PLUGINS_EXPLICIT=1; shift 2 ;;
     --plugin-version)   DSH_PLUGIN_VERSION="$2"; shift 2 ;;
     --print-version)    PRINT_VERSION=1; shift ;;
+    --print-plugins)    PRINT_PLUGINS=1; shift ;;
     -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
     *) printf '未知参数: %s\n' "$1" >&2; exit 1 ;;
   esac
 done
+
+# --legacy：一键复刻 0.2.1-rc.2 旧包结构，用于 A/B 对照或回退。
+# 只覆盖「用户没有显式指定」的项，显式 --version / --extra-plugins 仍优先。
+# 注意：不强行改 NODE_RUNTIME_VER —— resolve_node_runtime() 看到旧版 dsh 的
+# engines.node「^22.19 || >=24」会自动沿用 v22.22.0，与旧包完全一致。
+if [ "$LEGACY" = "1" ]; then
+  [ "$DSH_VERSION" = "auto" ] && DSH_VERSION="$LEGACY_VERSION"
+  [ "$EXTRA_PLUGINS" = "$SUBAGENT_PLUGINS" ] && EXTRA_PLUGINS="" && EXTRA_PLUGINS_EXPLICIT=1
+  COMMUNITY_PLUGINS=""
+  PNPM_BUNDLE=0
+fi
+
+# 最终插件清单：显式 EXTRA_PLUGINS 完全接管；否则「官方 subagent + 社区插件」。
+# --slim 会在 ④ 直接跳过 profile 插件安装，--legacy / --no-extra-plugins 已经是空清单，
+# 所以这里不会在兼容模式下又把社区插件加回来。
+if [ "$EXTRA_PLUGINS_EXPLICIT" = "0" ] && [ -n "$EXTRA_PLUGINS" ] && [ -n "$COMMUNITY_PLUGINS" ]; then
+  EXTRA_PLUGINS="$EXTRA_PLUGINS $COMMUNITY_PLUGINS"
+fi
 
 say()  { printf '\n\033[1;36m▶ %s\033[0m\n' "$*"; }
 ok()   { printf '  ✅ %s\n' "$*"; }
@@ -236,8 +298,11 @@ resolve_node_runtime() {
 }
 
 # ── 插件版本解析 ───────────────────────────────────────────────────────────
-# 两个 subagent 插件与 dsh 同 monorepo 锁步发版，但 npm 的 latest 标签是旧的
-# 0.0.1-rc.1；不显式带版本会装到不兼容的旧版。默认对齐到 DSH_VERSION。
+# 两套规则，别混：
+#   · @deepseek-ai/* 官方插件与 dsh 同 monorepo 锁步发版，npm latest 是旧的
+#     0.0.1-rc.1，不显式带版本会装到不兼容旧版 → 对齐到 DSH_VERSION。
+#   · 社区插件（dsh-context / dsh-guizang-design 等）独立发版，有自己的
+#     engines.dsh 兼容范围 → 取自己的 npm latest；套 DSH_VERSION 会装到不存在的版本。
 plugin_name() {
   local s="$1" rest
   if [[ "$s" == @*/* ]]; then
@@ -246,6 +311,15 @@ plugin_name() {
   else
     printf '%s' "${s%%@*}"
   fi
+}
+# 社区插件是「尽力而为」：第三方包随时可能改兼容性范围、拉不下来或加新依赖，
+# 不该因为它一个就毁掉整个离线包。官方 subagent 仍按严格模式处理。
+is_optional_plugin() {
+  local name="$1" c
+  for c in $COMMUNITY_PLUGINS; do
+    [ "$(plugin_name "$c")" = "$name" ] && return 0
+  done
+  return 1
 }
 plugin_has_version() {
   local s="$1" rest
@@ -273,6 +347,18 @@ resolve_plugin_spec() {
     /*|./*|../*|file:*|link:*) printf '%s' "$spec"; return 0 ;;
   esac
   if plugin_has_version "$spec"; then printf '%s' "$spec"; return 0; fi
+  # 社区插件 / 任意非 @deepseek-ai 官方包：按自己的 npm latest 解析，
+  # 不参与 DSH_PLUGIN_VERSION、DSH_VERSION、next 标签的任何对齐逻辑。
+  case "$spec" in
+    @deepseek-ai/*) ;;
+    *)
+      if ver="$(plugin_dist_tag "$spec" latest)" && [ -n "$ver" ]; then
+        printf '  · %s → npm latest %s（社区插件，版本不与 dsh 对齐）\n' "$spec" "$ver" >&2
+        printf '%s@%s' "$spec" "$ver"; return 0
+      fi
+      printf '  ⚠ %s 无法解析 npm latest，交给 pnpm 自行决定\n' "$spec" >&2
+      printf '%s' "$spec"; return 0 ;;
+  esac
   if [ -n "$DSH_PLUGIN_VERSION" ]; then
     printf '%s@%s' "$spec" "$DSH_PLUGIN_VERSION"; return 0
   fi
@@ -291,7 +377,53 @@ resolve_plugin_spec() {
   printf '%s' "$spec"
 }
 
-# --print-version：只解析、只打印，供 CI 的 resolve job 复用同一套逻辑
+# ── 打包阶段「检查更新」───────────────────────────────────────────────────
+# 每次构建都对四个插件重新查一遍 registry（不读缓存、不写死版本号）：
+#   · 本次使用版本：resolve_plugin_spec() 解出来的 spec 里的版本
+#   · registry 可用版本：npm dist-tags.latest（官方 subagent 的 latest 很旧，仅作对照）
+# 输出四列 TSV：包名 <TAB> 本次使用 <TAB> npm latest <TAB> 版本来源
+# 结果同时存进 PLUGIN_VERSION_ROWS，供 MANIFEST 的 plugin_versions 一行使用。
+PLUGIN_VERSION_ROWS=()
+plugin_spec_version() {
+  local s="$1" rest
+  case "$s" in
+    /*|./*|../*|file:*|link:*) printf 'local'; return 0 ;;
+  esac
+  if [[ "$s" == @*/* ]]; then
+    rest="${s#@}"
+    printf '%s' "${rest##*@}"
+  else
+    printf '%s' "${s##*@}"
+  fi
+}
+plugin_update_table() {
+  local raw spec name used latest src
+  PLUGIN_VERSION_ROWS=()
+  for raw in $EXTRA_PLUGINS; do
+    spec="$(resolve_plugin_spec "$raw")"
+    name="$(plugin_name "$spec")"
+    used=""
+    if plugin_has_version "$spec"; then
+      used="$(plugin_spec_version "$spec")"
+    fi
+    [ -n "$used" ] || used="(由 pnpm 决定)"
+    if plugin_has_version "$raw"; then
+      src="手动锁定"
+    elif [[ "$name" == @deepseek-ai/* ]]; then
+      src="对齐 dsh $DSH_VERSION"
+    else
+      src="npm latest"
+    fi
+    latest="$(plugin_dist_tag "$name" latest 2>/dev/null || true)"
+    [ -n "$latest" ] || latest="(不可达)"
+    # stdout 只出 TSV，诊断全部走 stderr，方便 CI 直接解析
+    printf '  · %s：本次 %s ｜ npm latest %s ｜ %s\n' "$name" "$used" "$latest" "$src" >&2
+    printf '%s\t%s\t%s\t%s\n' "$name" "$used" "$latest" "$src"
+    PLUGIN_VERSION_ROWS+=("$name=$used (latest $latest, $src)")
+  done
+}
+
+# --print-version / --print-plugins：只解析、只打印，供 CI resolve job 复用同一套逻辑
 if [ "$PRINT_VERSION" = "1" ]; then
   resolve_dsh_version \
     || die "无法自动解析 dsh 版本（registry 都不可达）。
@@ -299,6 +431,20 @@ if [ "$PRINT_VERSION" = "1" ]; then
   validate_dsh_version \
     || die "解析到的版本号不合法：$DSH_VERSION。请显式 --version <版本号>"
   printf '%s\n' "$DSH_VERSION"
+  exit 0
+fi
+
+# --print-plugins：输出打包阶段插件更新检查表（TSV），供 CI resolve job 写进摘要
+if [ "$PRINT_PLUGINS" = "1" ]; then
+  resolve_dsh_version \
+    || die "无法自动解析 dsh 版本（官方插件版本需要它对齐）。
+  可显式指定：--version 0.2.2-rc.1  或  DSH_VERSION=0.2.2-rc.1"
+  validate_dsh_version || die "解析到的版本号不合法：$DSH_VERSION"
+  if [ -z "$EXTRA_PLUGINS" ]; then
+    printf '# 本包未预装任何插件（--no-extra-plugins / --legacy / --slim）\n'
+  else
+    plugin_update_table
+  fi
   exit 0
 fi
 
@@ -365,6 +511,24 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
     "$DSH_VERSION" "$DSH_VERSION_SOURCE" >> "$GITHUB_OUTPUT"
 fi
 printf '%s\n' "$DSH_VERSION" > "$WORK/RESOLVED_VERSION"
+
+# ①-b2 打包阶段「检查更新」：四个插件逐个重新查 registry，不读缓存、不写死。
+# 输出 TSV 到文件（stdout 重定向不进子 shell，PLUGIN_VERSION_ROWS 数组得以保留），
+# 诊断信息走 stderr 直接进日志；结果写回 CI 供 resolve job 汇总。
+say "①-b2 打包阶段检查插件更新（每次重新查 npm registry）"
+if [ -z "$EXTRA_PLUGINS" ]; then
+  info "本包未预装任何插件（--no-extra-plugins / --legacy / --slim）"
+  : > "$WORK/plugin-versions.tsv"
+else
+  plugin_update_table > "$WORK/plugin-versions.tsv"
+fi
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+  {
+    printf 'plugin_versions<<DSH_PLUGIN_VERSIONS_EOF\n'
+    cat "$WORK/plugin-versions.tsv"
+    printf 'DSH_PLUGIN_VERSIONS_EOF\n'
+  } >> "$GITHUB_OUTPUT"
+fi
 
 say "①-c 匹配内置 Node 运行时（跟着 dsh 的 engines.node 走）"
 resolve_node_runtime
@@ -465,6 +629,13 @@ fi
 #      （optionalDependencies: @pnpm/exe.linux-x64 / linux-arm64 ...），
 #      在 x64 构建机上装出来的包装到 arm64 机器上跑不了。
 PNPM_VERSION="${PNPM_VERSION:-11.28.5}"
+if [ "$PNPM_BUNDLE" != "1" ]; then
+  say "③-b 跳过内置 pnpm（--legacy / --no-pnpm，复刻旧包结构）"
+  # WORK 缓存可能残留上一次构建的 pnpm，不清掉就不是真正的「旧包结构」
+  rm -f "$RT_DIR"/bin/pnpm "$RT_DIR"/bin/pnpx "$RT_DIR"/bin/pn "$RT_DIR"/bin/pnx 2>/dev/null || true
+  rm -rf "$RT_DIR/lib/node_modules/pnpm" 2>/dev/null || true
+  info "离线机 dsh plugin 不可用；Web UI 主体不受影响"
+else
 say "③-b 内置 pnpm（dsh plugin 需要）"
 if [ -f "$RT_DIR/bin/pnpm" ]; then
   ok "已存在 pnpm $(env PATH="$RT_DIR/bin:$PATH" "$RT_DIR/bin/pnpm" --version 2>/dev/null | tail -1)"
@@ -492,6 +663,7 @@ else
     warn "检测到 @pnpm/exe.*（平台相关）—— 版本可能不是预期的 11.x，跨架构打包会失效"
   fi
 fi
+fi  # PNPM_BUNDLE
 
 # ── ④ 预装 profile 插件（可选）────────────────────────────────────────────
 HOME_TPL="$APP/home-template"
@@ -502,7 +674,7 @@ if [ "$SLIM" = "1" ]; then
   say "④ 跳过 profile 插件预装（--slim）"
   mkdir -p "$HOME_TPL"
   warn "离线机首次启动会尝试联网拉取 profile bundle，失败后跳过（Web UI 主体不受影响）"
-  warn "--slim 也不会预装两个 subagent 插件"
+  warn "--slim 也不会预装任何插件"
 else
   say "④ 预装 profile 插件（首次启动联网拉取的那批，约 3~10 分钟）"
   # dsh 用 pnpm 在 $DSH_HOME/profiles/<profile>/ 下装 bundle；这里起一次 web 让它装完，
@@ -549,25 +721,28 @@ else
   kill "$SEED_PID" 2>/dev/null || true
   wait "$SEED_PID" 2>/dev/null || true
 
-  # ── ④-b 预装两个 subagent 插件（默认开）──────────────────────────────────
+  # ── ④-b 预装插件（默认开：两个官方 subagent + 两个社区插件）──────────────
   # 走官方入口 `dsh plugin --profile <name> add <spec...>`：它在 profile 目录
   # 跑 pnpm add，随后 reconcilePlugins() 会把声明了 `dsh.bundle` 的包自动追加
   # 进 package.json 的 dsh.profile.bundles（本地 dsh 源码 lib/plugin-*.js 已核实）。
   # 比手改 package.json 稳妥：上游改了清单格式也不会脱节。
   #
-  # 版本必须对齐 DSH_VERSION：这两个包与 dsh 同 monorepo 锁步发版，
-  # 0.2.2-rc.1 的 peerDependencies 精确锁 `0.2.2-rc.1`；而它们的 npm `latest`
-  # 标签停在 0.0.1-rc.1，裸包名会装到不兼容旧版。
+  # 版本策略见 resolve_plugin_spec()：官方包对齐 DSH_VERSION，社区包取自己的
+  # npm latest。两个社区插件都声明了 dsh.bundle.patch，会被写进 bundles。
+  # dsh-guizang-design 依赖 playwright / puppeteer-core，构建时必须跳过浏览器
+  # 下载：否则会在 arm64 构建机上拖回 x64 Chromium，包变大且平台不对。
   if [ -z "$EXTRA_PLUGINS" ]; then
-    info "④-b --no-extra-plugins：跳过 subagent 插件预装"
+    info "④-b --no-extra-plugins / --legacy：跳过插件预装"
     PLUGIN_STATUS="disabled (--no-extra-plugins)"
   elif [ ! -d "$TMP_HOME/profiles/web" ]; then
     warn "④-b profiles/web 未生成，无法预装 subagent 插件（看 ④ 的日志）"
     PLUGIN_STATUS="FAILED: profile web missing"
   else
-    say "④-b 预装 subagent 插件（默认，版本对齐 dsh $DSH_VERSION）"
+    say "④-b 预装插件（默认：官方包对齐 dsh $DSH_VERSION，社区包取 npm latest）"
     PLUGIN_SPECS=()
     PLUGIN_NAMES=()
+    PLUGIN_STRICT_NAMES=()
+    PLUGIN_OPTIONAL_NAMES=()
     for raw in $EXTRA_PLUGINS; do
       spec="$(resolve_plugin_spec "$raw")"
       PLUGIN_SPECS+=("$spec")
@@ -576,6 +751,11 @@ else
       # 这里猜不出名字，就不参与「按包名」的三重校验，只保留安装动作。
       if [[ "$n" == @*/* ]] || [[ "$n" =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*$ ]]; then
         PLUGIN_NAMES+=("$n")
+        if is_optional_plugin "$n"; then
+          PLUGIN_OPTIONAL_NAMES+=("$n")
+        else
+          PLUGIN_STRICT_NAMES+=("$n")
+        fi
       else
         info "$spec 是本地路径，跳过按包名的清单校验"
       fi
@@ -585,6 +765,7 @@ else
     PLUGIN_SPECS_TEXT="${PLUGIN_SPECS[*]}"
     info "待装：$PLUGIN_SPECS_TEXT"
     PLUGIN_FAIL=0
+    PLUGIN_PARTIAL=0
     # 逐个装：新版 dsh 的插件管理器是「一次一个 spec」地做兼容性检查并
     # 把 bundle 写进清单，一次塞多个可能只登记第一个。
     for pdir in "$TMP_HOME"/profiles/*/; do
@@ -592,58 +773,84 @@ else
       pname="$(basename "$pdir")"
       for spec in "${PLUGIN_SPECS[@]}"; do
         info "dsh plugin --profile $pname add $spec"
+        # 社区插件里的 playwright / puppeteer-core 不许在构建机上下载浏览器：
+        # 构建机架构未必等于目标机，而且离线包不需要捆绑 Chromium。
         if ! env PATH="$RT_DIR/bin:$PATH" DSH_HOME="$TMP_HOME" \
+                PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+                PUPPETEER_SKIP_DOWNLOAD=1 \
                 npm_config_registry="$NPM_REGISTRY" \
                 "$RT_DIR/bin/node" "$DSH_BIN" plugin --profile "$pname" add \
                 "$spec" >> "$LOG" 2>&1; then
           warn "profile $pname / $spec：主 registry 失败，改用 $NPM_REGISTRY_FALLBACK 重试"
           tail -20 "$LOG" 2>/dev/null | sed 's/^/    /'
           if ! env PATH="$RT_DIR/bin:$PATH" DSH_HOME="$TMP_HOME" \
+                  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+                  PUPPETEER_SKIP_DOWNLOAD=1 \
                   npm_config_registry="$NPM_REGISTRY_FALLBACK" \
                   "$RT_DIR/bin/node" "$DSH_BIN" plugin --profile "$pname" add \
                   "$spec" >> "$LOG" 2>&1; then
-            PLUGIN_FAIL=1
+            if is_optional_plugin "$(plugin_name "$spec")"; then
+              warn "社区插件 $spec 在 profile $pname 安装失败：跳过它继续打包（离线机只是少这一个插件）"
+              PLUGIN_PARTIAL=1
+            else
+              PLUGIN_FAIL=1
+            fi
           fi
         fi
       done
     done
-    # 三重校验：dependencies 有、bundles 有、node_modules 里真的落了盘
+    # 三重校验：dependencies 有、bundles 有、node_modules 里真的落了盘。
+    # 官方 subagent 严格（缺了就中止）；社区插件只告警，避免第三方包变动拖垮整包。
+    PLUGIN_OPTIONAL_TEXT="${PLUGIN_OPTIONAL_NAMES[*]:-}"
     for pdir in "$TMP_HOME"/profiles/*/; do
       [ -f "$pdir/package.json" ] || continue
       pname="$(basename "$pdir")"
-      if ! node -e '
+      if ! PLUGIN_OPTIONAL="$PLUGIN_OPTIONAL_TEXT" node -e '
         const fs = require("fs");
         const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
         const deps = j.dependencies || {};
         const bundles = j.dsh?.profile?.bundles || [];
+        const optional = (process.env.PLUGIN_OPTIONAL || "").trim().split(/\s+/).filter(Boolean);
         let bad = 0;
         for (const n of process.argv.slice(2)) {
           if (!deps[n])    { console.log("  缺 dependencies: " + n); bad = 1; }
           if (!bundles.includes(n)) { console.log("  缺 dsh.profile.bundles: " + n); bad = 1; }
         }
+        for (const n of optional) {
+          if (!deps[n] || !bundles.includes(n))
+            console.log("  ⚠ 社区插件未登记进清单（该插件装不上，已跳过）：" + n);
+        }
         process.exit(bad);
-      ' "$pdir/package.json" "${PLUGIN_NAMES[@]}"; then
-        warn "profile $pname 的插件清单校验不通过（上面列了缺什么）"
+      ' "$pdir/package.json" "${PLUGIN_STRICT_NAMES[@]}"; then
+        warn "profile $pname 的官方插件清单校验不通过（上面列了缺什么）"
         PLUGIN_FAIL=1
       fi
-      for n in "${PLUGIN_NAMES[@]}"; do
+      for n in "${PLUGIN_STRICT_NAMES[@]}"; do
         [ -d "$pdir/node_modules/$n" ] || {
           warn "profile $pname 缺少 node_modules/$n"; PLUGIN_FAIL=1; }
       done
+      for n in "${PLUGIN_OPTIONAL_NAMES[@]}"; do
+        [ -d "$pdir/node_modules/$n" ] || {
+          warn "profile $pname 未装社区插件 node_modules/$n（跳过，不影响打包）"; PLUGIN_PARTIAL=1; }
+      done
     done
-    if [ "$PLUGIN_FAIL" = "0" ]; then
+    if [ "$PLUGIN_FAIL" = "0" ] && [ "$PLUGIN_PARTIAL" = "0" ]; then
       PLUGIN_STATUS="bundled"
-      ok "subagent 插件已写入 dependencies + dsh.profile.bundles，并落盘到 node_modules"
+      ok "四个插件已写入 dependencies + dsh.profile.bundles，并落盘到 node_modules"
+    elif [ "$PLUGIN_FAIL" = "0" ]; then
+      PLUGIN_STATUS="bundled (partial: 部分社区插件未装上)"
+      warn "官方插件齐全，但至少有一个社区插件没装上；包照常产出，见 .MANIFEST.txt"
     else
       PLUGIN_STATUS="FAILED"
       tail -30 "$LOG" 2>/dev/null | sed 's/^/    /'
       if [ "$PLUGIN_STRICT" = "1" ]; then
-        die "subagent 插件预装失败。
-  继续打出去的包在离线机上就没有这两个插件，不符合「默认带上」的要求。
+        die "官方 subagent 插件预装失败。
+  继续打出去的包在离线机上就缺这两个插件，不符合「默认带上」的要求。
   排查：看 $LOG 尾部（pnpm 报的是网络、平台二进制还是 peerDeps）。
-  临时跳过：--no-extra-plugins；只告警不中止：PLUGIN_STRICT=0"
+  只关掉社区插件：--no-community-plugins；全关：--no-extra-plugins；
+  只告警不中止：PLUGIN_STRICT=0"
       else
-        warn "subagent 插件预装失败，按 PLUGIN_STRICT=0 继续打包（MANIFEST 标 FAILED）"
+        warn "官方插件预装失败，按 PLUGIN_STRICT=0 继续打包（MANIFEST 标 FAILED）"
       fi
     fi
   fi
@@ -695,8 +902,10 @@ say "⑤ 生成启动器与安装脚本"
 cat > "$APP/dsh" <<'EOF'
 #!/usr/bin/env bash
 # 包内直启：不安装也能跑（数据落在 ./home，卸载即删）
+# KYSEC 拦脚本文件时改用 stdin：cat dsh | DSH_SRC="$PWD" bash -s -- web --no-open
+#（bash -s 下 BASH_SOURCE[0] 未定义，set -u 会报错，故用 :- 兜底 + DSH_SRC 覆盖）
 set -uo pipefail
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="${DSH_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]:-}")" && pwd)}"
 export PATH="$HERE/runtime/bin:$PATH"
 export DSH_HOME="${DSH_HOME:-$HERE/home}"
 NODE="$HERE/runtime/bin/node"
@@ -719,15 +928,17 @@ chmod 0755 "$APP/dsh"
 
 # 包内 pnpm 包装：`dsh plugin` 底层就是 pnpm，离线机上直接用它更灵活
 # （不依赖 PATH 里有没有 node —— 它自己把 runtime/bin 塞进去）
+if [ "$PNPM_BUNDLE" = "1" ]; then
 cat > "$APP/pnpm" <<'EOF'
 #!/usr/bin/env bash
 # 包内 pnpm（用法示例）：
 #   ./pnpm --version                     看版本
 #   ./pnpm add <pkg>                     在当前目录装包（离线请用本地 tgz / file: 路径）
 #   ./pnpm store path                    看本机 store 位置（离线灌包会用到）
+# KYSEC 环境：cat pnpm | DSH_SRC="$PWD" bash -s -- --version
 # 注意：dsh 的插件要用 dsh plugin --profile <名> add <pkg>，它会切到 profile 目录执行
 set -uo pipefail
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+HERE="${DSH_SRC:-$(cd "$(dirname "${BASH_SOURCE[0]:-}")" && pwd)}"
 export PATH="$HERE/runtime/bin:$PATH"
 if [ ! -f "$HERE/runtime/bin/pnpm" ]; then
   printf 'pnpm 未内置在本包中（构建时安装失败）\n' >&2
@@ -749,6 +960,9 @@ printf '内置 pnpm 无法执行：请管理员把 %s 加入 KYSEC 信任白名�
 exit 1
 EOF
 chmod 0755 "$APP/pnpm"
+else
+  info "兼容模式：不生成包内 pnpm 包装脚本（与 0.2.1-rc.2 旧包结构一致）"
+fi
 
 cat > "$APP/install.sh" <<'EOF'
 #!/usr/bin/env bash
@@ -825,10 +1039,19 @@ exec_blocked_hint() {
   │  ❌ 别用 bash -c "$(cat install.sh)"（BASH_SOURCE 为空会报错）
   ├─ 3) 内置 Node 二进制被拦：启动器会自动改用系统动态加载器 ─────────
   │  手动验证：/lib64/ld-linux-x86-64.so.2 <prefix>/runtime/bin/node --version
-  │  （arm64 用 /lib/ld-linux-aarch64.so.1）
+  │  （arm64 用 /lib/ld-linux-aarch64.so.1；本包 node 是 ET_EXEC 非 PIE）
+  │  ★ 启动器脚本自己也会被拦，必须让 bash 去「读」它才能跑到回退：
+  │    bash ~/.local/bin/dsh web --no-open
+  │    直接敲 dsh web 会报 /usr/bin/env: 解释器错误: 权限不够
+  │    想照旧用 dsh：printf '%s\n' 'dsh() { bash "$HOME/.local/bin/dsh" "$@"; }' >> ~/.bashrc
+  │    && source ~/.bashrc
   ├─ 4) 分区 noexec ───────────────────────────────────────────────────
   │  mount | grep noexec  → 换到家目录下另一个可执行分区重新解压即可
-  └─ 5) 以上都无效（需管理员，普通用户到此为止）─────────────────────
+  ├─ 5) ★ 以上都无效时，先【重启一次整机】再复测 ──────────────────
+  │  实测麒麟 V10：同一份包、没改策略、没加白名单、没重装，
+  │  重启后 ./runtime/bin/node --version 直接出 v24.x，dsh web 正常。
+  │  零成本、零副作用，优先试；推测是 KYSEC 标签判定/安全服务状态被缓存。
+  └─ 6) 重启仍无效（需管理员）───────────────────────────────────────
      getstatus 看 exec control；把 <prefix>、~/.dsh、runtime/bin/node
      交给管理员加进「安全管理中心 → 信任白名单」，或 sudo setstatus softmode
      （是这条命令，不是 sudo bash install.sh；sudo 提权本身不解决问题）
@@ -869,7 +1092,7 @@ say "① 部署应用文件"
 mkdir -p "$PREFIX"
 cp -a "$SRC/runtime" "$PREFIX/" || die "复制 runtime 失败"
 cp -a "$SRC/kernel"  "$PREFIX/" || die "复制 kernel 失败"
-chmod 0755 "$PREFIX/runtime/bin/node" 2>/dev/null || true   # 解压/拷贝可能丢执行位
+chmod 0755 "$PREFIX"/runtime/bin/* 2>/dev/null || true   # 解压/跨机拷贝可能丢全部 bin 的执行位
 cp -a "$SRC/home-template" "$PREFIX/" 2>/dev/null || true
 cp -f "$SRC/dsh" "$PREFIX/" 2>/dev/null || true
 cp -f "$SRC/pnpm" "$PREFIX/" 2>/dev/null || true
@@ -896,7 +1119,7 @@ if [ -d "$PREFIX/home-template/profiles" ]; then
       cp -a "$p" "$DSH_HOME_DIR/profiles/" && ok "profiles/$name 已部署"
       continue
     fi
-    # 从旧包升级时 profile 已存在。若整包跳过，本包默认带的两个 subagent
+    # 从旧包升级时 profile 已存在。若整包跳过，本包默认带的四个插件
     # 插件就永远进不去 —— 这里保留用户自己的配置，只补齐缺失的插件。
     info "profiles/$name 已存在：保留现有配置，补齐本包新增的插件"
     if [ -d "$p/node_modules" ]; then
@@ -937,7 +1160,7 @@ if [ -d "$PREFIX/home-template/profiles" ]; then
     [ -f "$DEST/pnpm-lock.yaml" ] || cp -f "$p/pnpm-lock.yaml" "$DEST/pnpm-lock.yaml" 2>/dev/null || true
   done
 else
-  info "本包未预装 profile 插件（--slim 构建），离线机启动时会自动跳过缺失的 bundle"
+  info "本包未带 profile 插件目录（--slim 或精简/兼容构建），离线机启动时会自动跳过缺失的 bundle"
 fi
 ok "数据目录：$DSH_HOME_DIR"
 
@@ -979,23 +1202,93 @@ LAUNCHER
 fi
 
 say "④ 冒烟自检"
+# cp -a 可能连源文件的 KYSEC「不可信」标签一起带过来，导致装好的内置 Node
+# 仍被拦。直启失败时把 node 重建成本机新建文件（普通用户即可），再试一次。
+if ! "$PREFIX/runtime/bin/node" --version >/dev/null 2>&1; then
+  info "内置 Node 直接执行失败，尝试重建为本机新建文件（免 root）"
+  if cat "$PREFIX/runtime/bin/node" > "$PREFIX/runtime/bin/node.rebuild" 2>/dev/null && \
+     mv -f "$PREFIX/runtime/bin/node.rebuild" "$PREFIX/runtime/bin/node" 2>/dev/null; then
+    chmod 0755 "$PREFIX/runtime/bin/node" 2>/dev/null || true
+    if "$PREFIX/runtime/bin/node" --version >/dev/null 2>&1; then
+      ok "重建后可直接执行"
+    else
+      warn "重建后仍被拦；启动器会自动改用系统动态加载器（见 说明.md）"
+    fi
+  else
+    rm -f "$PREFIX/runtime/bin/node.rebuild" 2>/dev/null || true
+    warn "重建失败；启动器会自动改用系统动态加载器"
+  fi
+fi
+# 直启仍失败：实测「借系统动态加载器执行」这条回退能不能用。
+# 被 execve 的是系统自带、受信任的 ld-linux，node 只作为数据文件加载。
+# 本包内置 Node 是 ET_EXEC（非 PIE），不会触发 glibc 的 PIE 加载限制。
+LD_OK=""
+if ! "$PREFIX/runtime/bin/node" --version >/dev/null 2>&1; then
+  for LD in /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-aarch64.so.1 \
+            /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1; do
+    [ -x "$LD" ] || continue
+    if "$LD" "$PREFIX/runtime/bin/node" --version >/dev/null 2>&1; then LD_OK="$LD"; break; fi
+  done
+fi
 V="$("$PREFIX/runtime/bin/node" --version 2>&1)"
+V_OUT="$V"
 case "$V" in
   v[0-9]*) ok "Node $V" ;;
   *)
-    V="(不可执行)"
-    warn "内置 Node 无法执行：$("$PREFIX/runtime/bin/node" --version 2>&1)"
-    warn "这不代表包坏了 —— 多半是 KYSEC 执行控制 / noexec 挂载拦了 execve。"
-    warn "照上面 ⓪ 的提示处理；安装文件本身已经部署完成。"
+    V="(直启被拦)"
+    if [ -n "$LD_OK" ]; then
+      warn "内置 Node 不能被 execve（KYSEC / noexec），但动态加载器回退可用：$LD_OK"
+      ok   "安装文件已全部部署完成 —— 启动方式看下方「安装完成」的醒目提示"
+    else
+      # 直启和 ld.so 都失败：区分「node 这个文件被标记」还是「该目录/挂载
+      # 根本不允许执行任何 ELF」。用一个 30KB 的 /bin/true 副本做探针。
+      DIR_EXEC="unknown"
+      PROBE="$PREFIX/runtime/bin/.dsh-exec-probe"
+      if [ -x /bin/true ] && cp /bin/true "$PROBE" 2>/dev/null; then
+        chmod 0755 "$PROBE" 2>/dev/null || true
+        if "$PROBE" 2>/dev/null; then DIR_EXEC="yes"; else DIR_EXEC="no"; fi
+        rm -f "$PROBE" 2>/dev/null || true
+      fi
+      warn "内置 Node 无法执行：${V_OUT:-（无输出，通常就是 KYSEC 在 execve 层直接拒绝）}"
+      case "$DIR_EXEC" in
+        yes)
+          warn "同目录里 /bin/true 副本能跑 → 是 node 这个文件本身被标记/带了坏 xattr。"
+          warn "用源包原件重建 inode 试试："
+          warn "  cat <源包>/runtime/bin/node > <prefix>/runtime/bin/node.new"
+          warn "  mv <prefix>/runtime/bin/node.new <prefix>/runtime/bin/node && chmod 755 ..."
+          ;;
+        no)
+          warn "同目录里 /bin/true 副本也跑不了 → 该目录/挂载不允许执行任何 ELF"
+          warn "（noexec 挂载或 KYSEC 按目录拦截）。普通用户可换到未挂 noexec 的"
+          warn "分区重装（--prefix），或直接在源包目录里用 cat dsh | bash -s 启动。"
+          ;;
+        *) warn "多半是 KYSEC 执行控制 / noexec 挂载拦了 execve；用 getstatus 与 mount 定位。" ;;
+      esac
+      warn "安装文件本身已部署完成；都不行时需管理员把安装目录加入信任白名单。"
+    fi
     ;;
 esac
 DV="$(env PATH="$PREFIX/runtime/bin:$PATH" DSH_HOME="$DSH_HOME_DIR" \
       "$PREFIX/runtime/bin/node" "$PREFIX/kernel/node_modules/@deepseek-ai/dsh/lib/bin.js" --version 2>&1 | tail -1)"
 case "$DV" in
-  *"权限不够"*|*"Permission denied"*|*KYSEC*|*"cannot execute"*)
-    warn "dsh 启动被拦：$DV" ;;
+  ""|*"权限不够"*|*"Permission denied"*|*KYSEC*|*"cannot execute"*|*"解释器错误"*)
+    # 直启被拦时改用已验证可用的动态加载器再测一次，别把「能用」误报成「坏了」
+    DV_LD=""
+    if [ -n "$LD_OK" ]; then
+      DV_LD="$(env PATH="$PREFIX/runtime/bin:$PATH" DSH_HOME="$DSH_HOME_DIR" \
+               "$LD_OK" "$PREFIX/runtime/bin/node" \
+               "$PREFIX/kernel/node_modules/@deepseek-ai/dsh/lib/bin.js" --version 2>&1 | tail -1)"
+    fi
+    if [ -n "$DV_LD" ] && [[ "$DV_LD" != *权限不够* && "$DV_LD" != *Permission\ denied* ]]; then
+      ok "dsh $DV_LD（经动态加载器，普通用户可用；启动请加 bash 前缀，见下方提示）"
+    else
+      warn "dsh 启动被拦：${DV:-（无输出，多半是内置 Node 无法执行）}"
+    fi ;;
   *) ok "dsh $DV" ;;
 esac
+if [ ! -f "$PREFIX/runtime/bin/pnpm" ]; then
+  info "本包未内置 pnpm（兼容模式构建）—— dsh plugin 不可用，Web UI 主体不受影响"
+else
 PN="$(env PATH="$PREFIX/runtime/bin:$PATH" "$PREFIX/runtime/bin/pnpm" --version 2>/dev/null | tail -1)"
 if [ -n "$PN" ]; then
   ok "pnpm $PN（dsh plugin 依赖它，已内置）"
@@ -1020,12 +1313,80 @@ else
     warn "Web UI 主体不受影响。免 root 处理办法见 说明.md「KYSEC」一节。"
   fi
 fi
+fi  # 本包内置了 pnpm 才做上面的版本检测
 
 if [ "$NO_VERIFY" = "1" ]; then
   info "已按 --no-verify 跳过完整自检"
 elif [ -f "$PREFIX/verify-install.sh" ]; then
   info "下面跑一遍完整自检（会实起一次 Web 服务再关掉，约 10~60 秒）："
   bash "$PREFIX/verify-install.sh" --prefix "$PREFIX" || warn "自检有告警/失败项，看上面输出"
+fi
+
+# 直启被拦但 ld.so 回退可用时，装完必须告诉用户「别直接敲 dsh web」：
+# 启动器脚本本身也会被 KYSEC 拒绝 execve，得让 bash 去读它。
+KYSEC_TIP=""
+if [ -n "$LD_OK" ] && [ "$NO_LAUNCHER" != "1" ]; then
+  L="$HOME/.local/bin/dsh"
+  KYSEC_TIP="$(cat <<'KYSEC'
+
+ ⚠ 本机执行控制（KYSEC / noexec）拦的是「把文件当程序执行」。
+   安装本身已成功，但启动器脚本与内置 Node 都不能被 execve，
+   所以直接敲 dsh web 会报 `/usr/bin/env: 解释器错误: 权限不够`。
+   ★ 请改用下面任一种启动方式（普通用户，不需要 sudo）：
+
+   # 方式 1：让 bash 读启动器（不 exec 该脚本），启动器会自动走动态加载器
+   bash __L__ web --no-open
+
+   # 方式 2：若连 bash <脚本> 都被拦（打印 KYSEC: 权限不够），从管道喂给 bash
+   #（这个启动器用硬编码路径，不依赖 BASH_SOURCE，从 stdin 跑没问题）
+   cat __L__ | bash -s -- web --no-open
+
+   # 方式 3：把函数加进 ~/.bashrc，之后照旧敲 dsh web
+   printf '%s\n' 'dsh() { bash "$HOME/.local/bin/dsh" "$@"; }' >> ~/.bashrc
+   source ~/.bashrc
+
+   验证：bash __L__ --version     能打印版本号就说明通了
+   注意：动态加载器那条报 failed to map segment from shared object 时，
+        说明内核连 mmap 可执行段都拒了 —— 见 说明.md 的「执行控制诊断」一节。
+KYSEC
+)"
+  KYSEC_TIP="${KYSEC_TIP//__L__/$L}"
+fi
+
+# 兼容模式（--legacy / --no-pnpm / --no-extra-plugins）构建的包内容不同，
+# 安装完成提示按运行时真实文件判断，别写死「已内置」。
+PLUGIN_TIP=" ℹ 本包未预装插件（兼容模式 / --no-extra-plugins / --slim 构建）；
+   Web UI 主体不受影响，需要时按 $PREFIX/说明.md 的「离线安装插件」一节补装。"
+if [ -d "$DSH_HOME_DIR/profiles/web/node_modules/@deepseek-ai/dsh-subagent-codex" ]; then
+  PLUGIN_TIP=" ✅ 两个官方 subagent 已默认预装（版本与包内 dsh 对齐，无需再装）：
+   @deepseek-ai/dsh-subagent-codex
+   @deepseek-ai/dsh-subagent-claude-code
+   确认：ls $DSH_HOME_DIR/profiles/web/node_modules/@deepseek-ai/dsh-subagent-*/
+ ⚠ 这两个插件运行时调 OpenAI Codex / Anthropic Claude，能否用还看凭据与网络出口；
+   dsh 自身的 DeepSeek 对话不受影响。"
+fi
+if [ -d "$DSH_HOME_DIR/profiles/web/node_modules/dsh-context" ] \
+   || [ -d "$DSH_HOME_DIR/profiles/web/node_modules/dsh-guizang-design" ]; then
+  PLUGIN_TIP="$PLUGIN_TIP
+ ✅ 社区插件已预装（按各自 npm latest，版本不与 dsh 对齐）：
+   dsh-context  /  dsh-guizang-design（歸藏设计）
+   确认：ls $DSH_HOME_DIR/profiles/web/node_modules/dsh-{context,guizang-design}/package.json
+ ⚠ dsh-guizang-design 的图片/PDF 导出依赖 Playwright 浏览器，本包不捆绑 Chromium
+   （构建时已跳过下载），离线机上这类导出可能不可用；其余 skill 不受影响。"
+fi
+
+if [ -f "$PREFIX/runtime/bin/pnpm" ]; then
+  PNPM_TIP=" 还要装别的插件（dsh plugin 底层就是 pnpm，本包已内置 pnpm）：
+   dsh plugin --profile web add /path/to/plugin-1.0.0.tgz     从本地 tarball 装
+   dsh plugin --profile web add /path/to/plugin-dir           从本地目录装
+   $PREFIX/pnpm --version                                     确认 pnpm 可用
+ ⚠ pnpm add 默认仍会去 registry 拉「插件自己的依赖」。完全离线时请用
+   「有网机器装好整个 profile → 拷 node_modules 过来」的办法，详见
+   $PREFIX/说明.md 的「离线安装插件」一节。"
+else
+  PNPM_TIP=" ℹ 本包未内置 pnpm（兼容模式构建）：dsh plugin 不可用，
+   装插件请用「有网机器装好整个 profile → 拷 node_modules 过来」的办法，
+   详见 $PREFIX/说明.md 的「离线安装插件」一节。"
 fi
 
 cat <<TIP
@@ -1038,6 +1399,7 @@ cat <<TIP
    dsh web                      本机浏览器会自动打开
    dsh web --no-open            只起服务，不自动开浏览器
    dsh web --no-open --port 8080
+$KYSEC_TIP
 
  ⚠ 浏览器请用 Firefox 或 Chrome 打开（重要）：
    银河麒麟/统信自带的国产安全浏览器（奇安信可信浏览器、360、红莲花、搜狗等）
@@ -1052,20 +1414,9 @@ cat <<TIP
    bash $PREFIX/verify-install.sh
  （安装时想跳过这步：bash install.sh --no-verify）
 
- ✅ 两个 subagent 插件已默认预装（版本与包内 dsh 对齐，无需再装）：
-   @deepseek-ai/dsh-subagent-codex
-   @deepseek-ai/dsh-subagent-claude-code
-   确认：ls $DSH_HOME_DIR/profiles/web/node_modules/@deepseek-ai/dsh-subagent-*/
- ⚠ 这两个插件运行时调 OpenAI Codex / Anthropic Claude，能否用还看凭据与网络出口；
-   dsh 自身的 DeepSeek 对话不受影响。
+$PLUGIN_TIP
 
- 还要装别的插件（dsh plugin 底层就是 pnpm，本包已内置 pnpm）：
-   dsh plugin --profile web add /path/to/plugin-1.0.0.tgz     从本地 tarball 装
-   dsh plugin --profile web add /path/to/plugin-dir           从本地目录装
-   $PREFIX/pnpm --version                                     确认 pnpm 可用
- ⚠ pnpm add 默认仍会去 registry 拉「插件自己的依赖」。完全离线时请用
-   「有网机器装好整个 profile → 拷 node_modules 过来」的办法，详见
-   $PREFIX/说明.md 的「离线安装插件」一节。
+$PNPM_TIP
 
  首次使用需在页面里填 DeepSeek API Key（产品逻辑，需能访问 DeepSeek API）。
 
@@ -1086,6 +1437,10 @@ cat > "$APP/uninstall.sh" <<'EOF'
 #   bash uninstall.sh --purge             连 ~/.dsh 一起删（不可恢复）
 #   bash uninstall.sh --prefix /data/dsh  卸载装在别处的实例
 #   bash uninstall.sh --yes               非交互
+#
+# KYSEC 拦「把包内 .sh 当脚本执行」时，改用 stdin 入口（--yes 必须带）：
+#   cat uninstall.sh | bash -s -- --yes
+#   cat uninstall.sh | bash -s -- --yes --purge
 set -uo pipefail
 
 PREFIX="${DSH_PREFIX:-$HOME/.local/share/deepseek-harness}"
@@ -1096,7 +1451,19 @@ while [ $# -gt 0 ]; do
     --prefix) PREFIX="$2"; shift 2 ;;
     --purge)  PURGE_DATA=1; shift ;;
     --yes|-y) ASSUME_YES=1; shift ;;
-    -h|--help) awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; exit 0 ;;
+    --no-verify)
+      printf 'uninstall.sh 没有 --no-verify（那是 install.sh 的参数）。\n' >&2
+      printf '从管道执行请改用：cat uninstall.sh | bash -s -- --yes\n' >&2
+      exit 1 ;;
+    -h|--help)
+      f="${BASH_SOURCE[0]:-}"
+      if [ -n "$f" ] && [ -r "$f" ]; then
+        awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$f"
+      else
+        printf '%s\n' '用法: bash uninstall.sh [--purge] [--prefix DIR] [--yes]' \
+                      'KYSEC: cat uninstall.sh | bash -s -- --yes'
+      fi
+      exit 0 ;;
     *) printf '未知参数: %s\n' "$1" >&2; exit 1 ;;
   esac
 done
@@ -1112,6 +1479,12 @@ else
   printf '  · 数据目录：%s （保留；要连数据一起删加 --purge）\n' "${DSH_HOME:-$HOME/.dsh}"
 fi
 if [ "$ASSUME_YES" != "1" ]; then
+  # 从 stdin/管道执行时 stdin 已被脚本本身占用，read 会立刻 EOF
+  if [ ! -t 0 ]; then
+    printf '\n脚本从管道 / 重定向执行，读不到交互确认，已停止（没有删除任何东西）。\n' >&2
+    printf '请加 --yes 再跑：cat uninstall.sh | bash -s -- --yes\n' >&2
+    exit 1
+  fi
   printf '\n确认删除？[y/N] '
   read -r ans
   case "$ans" in y|Y|yes|YES) ;; *) printf '已取消\n'; exit 0 ;; esac
@@ -1131,6 +1504,229 @@ cat > "$APP/说明.md" <<'EOF'
 
 免 root、免网络、免包管理器。解压后跑 `install.sh` 即可。
 
+> 📦 **先看清包类型**：同目录 `.MANIFEST.txt` 的 `compat_mode` 一行 ——
+> `standard` = 当前版（含 pnpm + 两个官方 subagent + 两个社区插件）；
+> `legacy (0.2.1-rc.2 结构)` = 兼容模式，**不含 pnpm、不含任何预装插件**，
+> 本文「离线安装插件」一节在这种包上不适用。
+>
+> ⚠️ **务必把 `*.tar.gz` 原件拷到目标机、在目标机本机 `tar -xzf` 解压。**
+> 在 Windows 上解压后把「文件夹」拷进麒麟/统信，会丢光 Unix 执行位，
+> 且文件不带本机安全标签，KYSEC 机器会直接报「权限不够」——
+> 这跟包里有没有 pnpm、有没有插件**没有关系**，换旧版包也一样。
+
+> ⚠️ **银河麒麟 / 统信：若 `bash install.sh` 只打印一行 `KYSEC: 权限不够` 就退出**
+> （`uninstall.sh` 也一样、连一行安装日志都没有），说明安全模块拦的是
+> 「把包内 .sh 文件当脚本执行」，**不是脚本坏了、也不是权限不够，加 sudo 也没用**。
+> 改用下面这条（普通用户即可，已实测可从 stdin 完整装完，无需重新下载/打包）：
+>
+> ```bash
+> cd <本包目录>
+> cat install.sh | DSH_SRC="$PWD" bash -s -- --no-verify
+> ```
+>
+> 卸载**参数不同**，别照抄安装那条：`cat uninstall.sh | bash -s -- --yes`
+> （`--yes` 必须带：脚本从管道读，交互确认读不到输入；卸载脚本**没有**
+> `--no-verify`，也不需要 `DSH_SRC`）。连会话数据一起删就再加 `--purge`：
+> `cat uninstall.sh | bash -s -- --yes --purge`。
+> 安装时若用过 `--prefix /data/dsh` 或 `DSH_PREFIX`，卸载要用同一个值
+> （`cat uninstall.sh | DSH_PREFIX=/data/dsh bash -s -- --yes`）。
+> 背景与其他办法见本文「注意」一节、README「银河麒麟专属」章节。
+>
+> ⚠️ **装完 `dsh web` 报 `/usr/bin/env: 解释器错误: 权限不够`？** 安装是成功的，
+> 是 `~/.local/bin/dsh` 这个**启动器脚本本身**也被拦在 execve 层，所以根本没跑到
+> 内置的「动态加载器回退」。启动改成让 bash **读**这个脚本即可（普通用户）：
+>
+> ```bash
+> bash ~/.local/bin/dsh web --no-open
+> bash ~/.local/bin/dsh --version        # 能出版本号就通了
+>
+> # 想继续照旧敲 dsh web：往 ~/.bashrc 加个函数（不 exec 任何新文件）
+> printf '%s\n' 'dsh() { bash "$HOME/.local/bin/dsh" "$@"; }' >> ~/.bashrc
+> source ~/.bashrc
+> ```
+>
+> ⚠️ **若连 `bash 某个.sh` 都只回一句 `KYSEC: 权限不够`（enforce 严格模式，
+> 连自己新建的 test.sh 也一样）**，上面几条全无效，一律改成从管道喂给 bash：
+>
+> ```bash
+> cat ~/.local/bin/dsh | bash -s -- --version
+> cat ~/.local/bin/dsh | bash -s -- web --no-open
+> cat ./dsh | DSH_SRC="$PWD" DSH_HOME=~/.dsh bash -s -- web --no-open   # 包内直启，先 cd 进包目录
+> cat test.sh | bash                                      # 诊断脚本同理，别 bash test.sh
+>
+> printf '%s\n' 'dsh() { cat "$HOME/.local/bin/dsh" | bash -s -- "$@"; }' >> ~/.bashrc
+> source ~/.bashrc
+> ```
+>
+> `cat` 读文件是允许的，被 execve 的只有系统自带的 `bash`；`cat test.sh` 能显示内容
+> 而 `bash test.sh` 报 KYSEC，正好证明这一点。
+>
+> 原理：被 execve 的只有系统自带的 `bash` 和 `ld-linux`，包内脚本与 Node
+> 都只作为数据被读取/加载。详见「注意」一节的 KYSEC 部分。
+
+## 执行控制诊断（ld.so 也报 `failed to map segment` 时）
+
+如果
+`/lib64/ld-linux-x86-64.so.2 <prefix>/runtime/bin/node --version`
+报 `error while loading shared libraries: ... failed to map segment from shared object`，
+说明内核连 `mmap(PROT_EXEC)` 都拒了（noexec 挂载或 KYSEC 可执行映射检查），
+不止是「脚本文件被拦」。整段贴进终端跑一次，**从 stdin 喂给 bash，不执行任何脚本文件**
+（把 `S` / `Q` 改成你的实际路径）：
+
+```bash
+cat <<'P' | bash
+S=~/dsh/deepseek-harness-0.2.2-rc.1-offline-amd64
+Q=~/.local/share/deepseek-harness
+echo "[1] 源包 node:     "; "$S/runtime/bin/node" --version 2>&1 | head -2
+echo "[2] 安装目录 node: "; "$Q/runtime/bin/node" --version 2>&1 | head -2
+echo "[3] 目录可执行性:  "
+cp /bin/true "$Q/runtime/bin/.probe" && chmod +x "$Q/runtime/bin/.probe" && \
+  { "$Q/runtime/bin/.probe" && echo "    能跑 → node 文件本身被标记" || echo "    不能跑 → 目录/noexec 问题"; }
+rm -f "$Q/runtime/bin/.probe"
+echo "[4] noexec 挂载:   "; mount | grep noexec | grep -Ev '/(proc|sys|dev|run|snap)' | head -8
+echo "[5] getstatus:     "; getstatus 2>/dev/null | head -12
+echo "[6] /tmp 可执行:   "
+cp /bin/true /tmp/.dsh-probe && chmod +x /tmp/.dsh-probe && \
+  { /tmp/.dsh-probe && echo "    /tmp 能跑 ELF" || echo "    /tmp 也不能跑"; }
+rm -f /tmp/.dsh-probe
+P
+```
+
+| 结果 | 判断与做法 |
+|---|---|
+| **[1] 能出 `v24.x`、[2] 不能** | `cp -a` 把坏 xattr 带进了安装目录。用源包原件重建 inode（新文件不带旧标签）：`cat "$S/runtime/bin/node" > "$Q/runtime/bin/node.new" && mv -f "$Q/runtime/bin/node.new" "$Q/runtime/bin/node" && chmod 755 "$Q/runtime/bin/node"`，再 `"$Q/runtime/bin/node" --version`。也可不装、直接在源包目录跑：`cd "$S" && cat dsh \| DSH_HOME=~/.dsh bash -s -- web --no-open` |
+| **[3] 显示「不能跑」** | 该目录/挂载不允许执行**任何** ELF。看 `[4]`/`[6]`，换到没挂 noexec 的分区重装：`cat install.sh \| DSH_SRC="$PWD" bash -s -- --prefix <可执行目录> --no-verify` |
+| **[1] 也不能跑、[6] /tmp 也不能跑** | **先重启一次整机再复测**（实测麒麟 V10 上这样就恢复，零成本）；重启无效才找管理员把 `<prefix>`、`~/.dsh`、包内 `runtime/bin/node` 加信任白名单 |
+
+## `root` + `chmod 777` 仍报「权限不够」时
+
+```text
+root@ghn-pc:.../runtime/bin# ./node --version
+bash: ./node: 权限不够
+root@ghn-pc:.../runtime/bin# chmod 777 node
+root@ghn-pc:.../runtime/bin# ./node --version
+bash: ./node: 权限不够
+```
+
+这已经排除了「用户权限不够」和「没有执行位」两件事，**别再试 chmod / sudo / chown**。
+剩下只可能是 `noexec` 挂载、KYSEC 文件标签、麒麟三权分立或文件损坏。
+
+> 🛑 **别把下面这段存成 `test.sh` 再 `bash test.sh`**：实测只回
+> `KYSEC: 权限不够`，一行都不会跑（`cat test.sh` 能正常显示内容）。
+> 要么整段直接贴进终端，要么存成文件后 `cat test.sh | bash`
+> （等价 `bash -s < test.sh`）。
+> 若这条又报 `立即文档…（需要"P"）` 加 `$'bash\r': 未找到命令`，是 CRLF 行尾，
+> 改用 `tr -d '\r' < test.sh | bash`（详见本文「CRLF 行尾」一节）。
+
+整段贴进终端（从 stdin 喂给 bash，不执行任何脚本文件；`N` 改成实际路径）：
+
+```bash
+cat <<'P' | bash
+N=~/dsh/deepseek-harness-0.2.2-rc.1-offline-amd64/runtime/bin/node
+D=$(dirname "$N")
+echo "── [1] 文件身份"; file "$N" 2>/dev/null
+stat -c '  mode=%A(%a) uid=%u size=%s inode=%i' "$N"
+printf '  头4字节: '; head -c 4 "$N" | od -An -tx1
+echo "── [2] 挂载属性"; findmnt -T "$D" -o TARGET,SOURCE,FSTYPE,OPTIONS 2>/dev/null | head -3
+echo "── [3] ELF 执行基线 + 同目录对照"
+/bin/true && echo "  系统路径 ELF 能跑"
+cp /bin/true "$D/.probe" 2>/dev/null && chmod 755 "$D/.probe"
+if "$D/.probe" 2>/dev/null; then echo "  拷进本目录能跑 → 问题在 node 这个文件本身"; else echo "  拷进本目录不能跑 → 看 [2] 有没有 noexec；没有则是 KYSEC 按文件标签拦"; fi
+rm -f "$D/.probe"
+echo "── [4] 安全标签 / xattr"
+getfattr -d -m- "$N" 2>/dev/null || echo "  (getfattr 不可用或文件无 xattr)"
+ls -lZ "$N" 2>/dev/null; lsattr "$N" 2>/dev/null
+getstatus 2>/dev/null | head -12
+echo "── [5] ld.so 直载（只测 mmap(PROT_EXEC)）"
+/lib64/ld-linux-x86-64.so.2 "$N" --version 2>&1 | head -3
+echo "── [6] 换 inode 后是否恢复"
+cat "$N" > "$D/node.new" && chmod 755 "$D/node.new" && "$D/node.new" --version 2>&1 | head -2
+rm -f "$D/node.new"
+echo "── [7] /tmp 对照"
+cp /bin/true /tmp/.dsh-probe && chmod 755 /tmp/.dsh-probe && \
+  { /tmp/.dsh-probe && echo "  /tmp 能跑 ELF" || echo "  /tmp 也不能跑"; }
+rm -f /tmp/.dsh-probe
+P
+```
+
+| 结果 | 做法 |
+|---|---|
+| [1] 头 4 字节不是 `7f 45 4c 46` | 文件被破坏，重新拷 `*.tar.gz` 原件，别拷文件夹 |
+| [3] 拷进本目录不能跑 | 先看 [2] OPTIONS 有无 `noexec`：有 → 挂载问题；没有 → KYSEC 连新建文件也不给执行标签（`/bin/true` 拷进来同样被拦，别误判成目录问题）。再看 [7]，`/tmp` 能跑就解压到 `/tmp` 再测；root 可 `mount -o remount,exec <挂载点>` |
+| [3] 能跑 + [6] 换 inode 后能跑 | 旧 inode 带「不可信」标签（Windows 解压后拷入的典型症状）。**在麒麟本机从 tar.gz 原件重新解压**：`mkdir -p ~/dsh-ab && tar -xzf <包>.tar.gz -C ~/dsh-ab`，再跑新目录里的 `runtime/bin/node --version` |
+| [3] 能跑 + [4] 有 `security.*` xattr + [6] 仍不行 | KYSEC 按文件标签拦截，用户态无解。管理员（三权分立机器需 `secadm`）把 `runtime/bin/node`、`<prefix>`、`~/.dsh` 加信任白名单，或临时 `setstatus softmode` |
+| [5] 报 `failed to map segment` | 连 `mmap(PROT_EXEC)` 都被拒，同「[3] 不能跑」与上一条处理 |
+
+#### 实测判例：全局 KYSEC 策略（★ 重启即恢复）
+
+麒麟 V10 实测：`/home` 挂载 `rw,relatime`（**无 noexec**）、node 是完好 ELF 且 777、
+但带 `security.kysec` 标签、`exec control : warning`；拷进同目录的 `/bin/true`
+不能跑、换 inode 不行、`/tmp` 拷 `/bin/true` 也不行、`ld-linux` 直载报
+`failed to map segment from shared object`。
+
+**结论**：拦人的不是 `exec control`（它已是 warning 只告警），是 KYSEC 可信标签
+机制在 `mmap(PROT_EXEC)` 层拒绝**任何未经系统登记的用户文件**。
+chmod / sudo / 换 inode / 换目录 / 本机重新解压 / `ld.so` / `--legacy` 旧包
+全部无效；`sudo ./node` 也无效 —— **要改的是策略，不是身份**。
+
+> ✅ **最终解法（2026-11-11 实测确认）：重启一次麒麟虚拟机就好了。**
+> 同一份包、同一个 node，没改 KYSEC 策略、没加白名单、没切 root、没重装，
+> 重启后 `./runtime/bin/node --version` 直接出 `v24.x`，`dsh web` 也正常。
+> **在动 `setstatus` / 找管理员之前，务必先重启一次**：成本最低、零副作用。
+> 推测是 KYSEC 对 inode 可信标签的判定（或安全守护进程状态）被缓存/卡住，
+> 重启后重新初始化即恢复；机制未完全确认，但现象确凿。
+>
+> 重启后收尾：`./runtime/bin/node --version` →
+> `rm -f runtime/bin/node.new runtime/bin/.dsh-probe runtime/bin/.probe /tmp/.dsh-probe` →
+> `chmod 755 runtime/bin/node`（排查时改成了 777）→
+> `cat verify-install.sh | DSH_PREFIX="$HOME/.local/share/deepseek-harness" bash -s -- --no-smoke` →
+> `cat ~/.local/bin/dsh | bash -s -- web --no-open`。
+> 浏览器用 **Firefox** 打开日志里带 `?token=` 的完整 URL（国产安全浏览器会一直「重新连接中」）。
+
+**只有重启后仍不行**，才需要管理员一次性动作
+（`three admin : off` 时 root 即完整管理员，无需 secadm）：
+
+```bash
+su -
+setstatus --help 2>&1 | head -60    # 先看支持哪些子命令，别猜参数
+getstatus
+setstatus softmode                  # 临时放宽
+getstatus
+exit
+./runtime/bin/node --version        # 回普通用户验证，出 v24.x 即成
+```
+
+或图形界面「安全管理中心 → 应用控制 / 可信程序」加入白名单：
+包内 `runtime/bin/node`、`<prefix>`、`~/.dsh`。
+想更精准可查 `command -v setfattr getfattr` 后试
+`setfattr -x security.kysec <node>`（先 `cp -a node node.bak` 备份，不保证成功）。
+
+顺手查一下系统里有没有**受信任**的 Node；能跑就完全绕开被拦的包内 ELF（普通用户即可）：
+
+```bash
+command -v node || true
+ls -l /usr/bin/node /usr/local/bin/node 2>/dev/null
+/usr/bin/node --version 2>/dev/null; /usr/local/bin/node --version 2>/dev/null
+# 能出版本号就：
+P=~/.local/share/deepseek-harness
+/usr/bin/node "$P/kernel/node_modules/@deepseek-ai/dsh/lib/bin.js" web --no-open
+```
+
+`dsh 0.2.2-rc.1` 要求 Node ≥24.9.0，系统 Node 太旧起不来就别硬试。
+
+> 📌 这**与 pnpm、预装的四个插件无关**：执行的是 `runtime/bin/node` 本体，没走到插件加载。
+> 旧包「能装成功」多半是那份 Node v22 ELF 在本机解压、拿到了可执行标签。
+> A/B 验证：用 `--legacy` 打 0.2.1-rc.2 旧包，同样**本机 `tar -xzf` 解压**再测 node；
+> 若旧包出 `v22.x` 而新包不行，差别就锁定在 Node ELF / 文件来源上。
+> 注意 `dsh 0.2.2-rc.1` 要求 Node ≥24.9.0，标准包不能换成 v22 运行时。
+>
+> 日常仍是普通用户操作（本机解压、换目录、stdin 安装都不需要 root），
+> 只有改挂载属性和安全白名单才需要管理员。
+
+> 注：`bash ~/.local/bin/dsh` 若也被拦（只回一句 `KYSEC: 权限不够`），
+> 改成从管道喂：`cat ~/.local/bin/dsh | bash -s -- web --no-open`
+> （该启动器用硬编码路径，不依赖 `BASH_SOURCE`）。
+
 ## 版本怎么来的
 
 **包里的 dsh 版本不是写死的。** 构建时脚本会去 npm registry 读
@@ -1141,7 +1737,9 @@ cat > "$APP/说明.md" <<'EOF'
   和同目录的 `.MANIFEST.txt`（`version` / `version_source` 两行）。
 - 要**复现旧版本**或冻结升级，构建时显式传 `--version 0.2.1-rc.2`。
 - 要追预发布线，用 `--dist-tag next`（或 `alpha`）。
-- 两个 subagent 插件的版本会自动与 dsh 对齐，不用手动指定。
+- 两个官方 subagent 的版本自动与 dsh 对齐；两个社区插件
+  （`dsh-context`、`dsh-guizang-design`）按各自 npm `latest` 自动更新，
+  同样不用手动指定（都不写死版本号，不会停在某个旧版）。
 
 ## 安装
 
@@ -1196,26 +1794,39 @@ dsh web --no-open --host 192.168.1.10 --trusted-host 192.168.1.10:3080   # 允�
 | dsh 及全部 npm 依赖 | `<prefix>/kernel`（构建时 `npm install` 好的完整依赖树） |
 | 原生模块（node-pty 等） | `<prefix>/kernel/node_modules`，已按架构预编译/解包好 |
 | profile 插件（首次启动会联网拉的那批） | `<prefix>/home-template`，安装时并入 `~/.dsh` |
-| **两个 subagent 插件（默认预装）** | 同上，已写进 `web` profile 的依赖与 bundles |
+| **四个插件（默认预装）** | 同上，已写进 `web` profile 的依赖与 bundles |
 
-默认预装的两个官方插件：
+默认预装两类、共四个插件，版本规则完全不同：
 
-- `@deepseek-ai/dsh-subagent-codex`
-- `@deepseek-ai/dsh-subagent-claude-code`
+| 插件 | 来源 | 版本怎么定 |
+|---|---|---|
+| `@deepseek-ai/dsh-subagent-codex` | 官方 | 与包内 dsh **完全一致**（同 monorepo 锁步发版） |
+| `@deepseek-ai/dsh-subagent-claude-code` | 官方 | 同上 |
+| `dsh-context` | 社区 npm 包 | 自己的 npm `latest`（如 0.90.0），**不与 dsh 对齐** |
+| `dsh-guizang-design`（歸藏设计） | 社区 npm 包 | 自己的 npm `latest`（如 0.1.4），**不与 dsh 对齐** |
 
-它们与 dsh 同一个 monorepo 锁步发版，所以**版本与包内 dsh 完全一致**
-（这两个包的 npm `latest` 标签是很旧的 `0.0.1-rc.1`，裸装会不兼容）。
-包里连它们的平台二进制（`@openai/codex-linux-*`、`claude-agent-sdk-linux-*`）
-也按目标架构一并装好了，离线机不需要再联网。
+官方两个包与 dsh 同 monorepo 锁步发版，它们的 npm `latest` 标签是很旧的
+`0.0.1-rc.1`，裸装会不兼容，所以打包时显式锁到 DSH_VERSION；平台二进制
+（`@openai/codex-linux-*`、`claude-agent-sdk-linux-*`）也按目标架构一并装好。
+社区两个包各自独立发版，`engines.dsh` 声明了兼容范围，打包时取自己的 latest，
+**不会**被拼成 `dsh-context@0.2.2-rc.5` 这种不存在的版本。
 
 确认一下（在离线机上）：
 
 ```bash
 ls ~/.dsh/profiles/web/node_modules/@deepseek-ai/dsh-subagent-{codex,claude-code}/package.json
-# package.json 里 dependencies 与 dsh.profile.bundles 都应该有这两项
+ls ~/.dsh/profiles/web/node_modules/dsh-{context,guizang-design}/package.json
+# package.json 里 dependencies 与 dsh.profile.bundles 都应该有这四项
 ```
 
-> 只有用 `--slim` 或 `--no-extra-plugins` 构建的包才不带这两个插件。
+`dsh-guizang-design` 依赖 `playwright` / `puppeteer-core` 做网页 PPT、卡片、
+PDF 导出；包内已装好这些 JS 依赖，但**不含 Chromium 浏览器二进制**（构建时
+特意跳过下载，避免 arm64 包里混进 x64 浏览器、体积暴涨）。离线机上文字类
+skill 正常，需要导出图片/PDF 时要自备浏览器并配置 `PLAYWRIGHT_BROWSERS_PATH`。
+
+> `--slim` / `--legacy` / `--no-extra-plugins` 构建的包不带这些插件；
+> `--no-community-plugins` 只去掉两个社区插件。社区插件若因兼容性/网络
+> 装不上，只告警、不中止打包，包里其它功能照常可用。
 > 具体带了哪些、版本多少，看同目录 `.MANIFEST.txt` 的
 > `extra_plugins` / `extra_specs` 两行。
 
@@ -1238,12 +1849,35 @@ dsh plugin --profile web add <包>      # 官方入口（等价于在 profile �
 <prefix>/pnpm --version                # 确认内置 pnpm 可用
 ```
 
-> **本包已经默认带上了** `@deepseek-ai/dsh-subagent-codex` 与
-> `@deepseek-ai/dsh-subagent-claude-code`，**不用再手动装**。
-> 注意：这两个 subagent 运行时调用的是 OpenAI Codex / Anthropic Claude 的
-> 服务，能否真正跑通还取决于离线机有没有对应凭据与网络出口。
-> 本包保证的是「插件已装好、能被 dsh 加载」，不保证外部模型可达；
+> **本包已经默认带上了四个插件**：`@deepseek-ai/dsh-subagent-codex`、
+> `@deepseek-ai/dsh-subagent-claude-code`、`dsh-context`、
+> `dsh-guizang-design`，**不用再手动装**。
+> `dsh-guizang-design` 的导出图片/PDF 还需要本机自备浏览器。
 > dsh 自身的 DeepSeek 对话功能不受影响。
+
+### 两个 subagent 必须先配端点（重要）
+
+插件只是**调度壳**：它启动包内的 Codex / Claude Code 原生进程、传任务、收结果，
+本身没有模型能力。真正「具备编程能力」的是模型服务端点，打包带不进去。
+
+本包在 `subagent-endpoints/` 里放了两份 DeepSeek 官方配置模板，
+**填一个 DeepSeek API Key 就能用**（国内可达，不用 OpenAI / Anthropic 账号）：
+
+```bash
+mkdir -p ~/.codex ~/.claude
+cp subagent-endpoints/codex-config.toml.example ~/.codex/config.toml
+cp subagent-endpoints/claude-code-settings.json.example ~/.claude/settings.json
+# 把两份文件里的 YOUR_DEEPSEEK_API_KEY 换成自己的 sk- 开头 Key
+dsh web --no-open          # 重启 web 后生效
+```
+
+Key 在 https://platform.deepseek.com/api_keys 创建，按 token 计费。
+**不能只 export 环境变量** —— dsh 0.2.2 的 provider 会清理凭据类环境变量，
+必须写进产品原生配置文件。完整说明见 `subagent-endpoints/README.md`。
+
+> 本包保证「插件已装好、能被 dsh 加载」；端点是否可达取决于目标机到
+> `api.deepseek.com` 的网络。没配 Key 的话，两个子代理第一次委派会直接失败，
+> 但这与 dsh 主体功能无关。
 
 ### 三种可行做法，按「能不能联网」选
 
@@ -1314,6 +1948,39 @@ bash uninstall.sh            # 保留会话数据
 bash uninstall.sh --purge    # 连 ~/.dsh 一起删
 ```
 
+## CRLF 行尾（自建脚本 / 从 Windows 复制命令时）
+
+包内脚本全是 LF，但你自己新建的 `test.sh`、从 Windows 复制粘贴保存的脚本
+可能带 `\r\n`。典型报错：
+
+```text
+bash:行24: 警告：立即文档在第 1 行被文件结束符分隔（需要"P"）
+bash:行24: $'bash\r': 未找到命令
+```
+
+成因：`cat <<'P' | bash\r` 里的 `\r` 让 bash 去找名为 `bash\r` 的命令，
+结尾的 `P\r` 又不等于分隔符 `P`，heredoc 找不到结束、整块被吞掉。
+**这与 KYSEC 无关**，别再往权限方向查。
+
+```bash
+tr -d '\r' < test.sh | bash                                  # 不改文件，推荐
+sed -i 's/\r$//' test.sh install.sh uninstall.sh dsh pnpm  # 或把文件修好
+# 通用 stdin 入口也可加一层过滤：
+cat install.sh | tr -d '\r' | DSH_SRC="$PWD" bash -s -- --no-verify
+```
+
+最省事的是别存文件：把诊断命令整段直接粘贴进终端；或删掉首行
+`cat <<'P' | bash` 与末行 `P` 后逐行粘贴（交互式 shell 会保留变量）。
+
+📦 **本包已自带 `diagnose-exec.sh`**（构建时以 LF 写入，不用手打、不会有 CRLF）。
+在包目录里执行这一条就能跑完整 7 项诊断，普通用户即可：
+
+```bash
+cat diagnose-exec.sh | bash -s --
+# 或显式指定 node 路径：
+cat diagnose-exec.sh | bash -s -- /path/to/runtime/bin/node
+```
+
 ## 注意
 
 - 首次使用要在页面里配置 **DeepSeek API Key**；调用模型本身需要能访问 DeepSeek API。
@@ -1334,9 +2001,11 @@ bash uninstall.sh --purge    # 连 ~/.dsh 一起删
      和 `pnpm` 包装脚本都会自动回退到系统动态加载器
      （`/lib64/ld-linux-x86-64.so.2`，arm64 为 `/lib/ld-linux-aarch64.so.1`），
      普通用户即可，无需改系统设置；`dsh plugin` 也覆盖到了。
-  5. 以上都无效才是机器安全策略：请管理员把安装目录、`~/.dsh`、
+  5. ★ 以上都无效时先【重启一次整机】：实测麒麟 V10 上同一份包、未改任何策略，
+     重启后 `./runtime/bin/node --version` 即出 v24.x、`dsh web` 正常，零成本。
+  6. 重启仍无效才是机器安全策略：请管理员把安装目录、`~/.dsh`、
      `runtime/bin/node` 加入「安全管理中心 → 信任白名单」，
-     或临时 `sudo setstatus softmode`。普通用户到此为止，包本身没有问题。
+     或临时 `sudo setstatus softmode`。包本身没有问题。
 - 部分实验性 bundle（如 dsh-im）与当前 dsh 运行时版本不兼容，启动时会打印
   `skipping profile bundle` 并跳过——这是上游现状，Web UI 主体不受影响。
 EOF
@@ -1354,6 +2023,27 @@ bash uninstall.sh               # remove (keeps ~/.dsh data)
 ```
 
 See 说明.md (Chinese) for details.
+
+> The two bundled subagent plugins are dispatch shells only. To actually use them,
+> fill a DeepSeek API key into the templates in subagent-endpoints/ (Codex
+> config.toml + Claude Code settings.json). See subagent-endpoints/README.md.
+> Without a key the rest of dsh still works; only subagent delegation fails.
+
+> Kylin/UOS: if `bash install.sh` prints only `KYSEC: 权限不够` and exits immediately,
+> the security module blocks executing .sh files from this directory. Use stdin instead
+> (no root, no sudo, verified): `cat install.sh | DSH_SRC="$PWD" bash -s -- --no-verify`
+>
+> If installation succeeds but `dsh web` fails with
+> `/usr/bin/env: bad interpreter: Permission denied`, the launcher script itself
+> is blocked at execve (not broken). Run it through bash so the bundled
+> dynamic-loader fallback can kick in:
+>   `bash ~/.local/bin/dsh --version`
+>   `bash ~/.local/bin/dsh web --no-open`
+> To keep typing `dsh web`: add a shell function
+>   `printf '%s\n' 'dsh() { bash "$HOME/.local/bin/dsh" "$@"; }' >> ~/.bashrc && source ~/.bashrc`
+> Verify the loader path first:
+>   `/lib64/ld-linux-x86-64.so.2 <prefix>/runtime/bin/node --version`
+>   (arm64: `/lib/ld-linux-aarch64.so.1`). The bundled node is ET_EXEC (non-PIE).
 EOF
 # 装机自检脚本（可选：没带也只是跳过，不影响打包）
 if [ -f "$KIT_DIR/verify-install.sh" ]; then
@@ -1369,8 +2059,117 @@ if [ -f "$KIT_DIR/diagnose-web.sh" ]; then
   chmod 0755 "$APP/diagnose-web.sh"
   ok "已内置 diagnose-web.sh（Web 端四道关卡诊断）"
 fi
+# 执行控制诊断（可选）：KYSEC / noexec 拦内置 Node 时一次定位
+if [ -f "$KIT_DIR/diagnose-exec.sh" ]; then
+  cp -f "$KIT_DIR/diagnose-exec.sh" "$APP/diagnose-exec.sh"
+  chmod 0755 "$APP/diagnose-exec.sh"
+  ok "已内置 diagnose-exec.sh（执行控制诊断：cat diagnose-exec.sh | bash -s --）"
+fi
 
 ok "启动器 / install.sh / uninstall.sh / 说明.md 已生成"
+
+# ── ⑤-c 两个 subagent 的 DeepSeek 端点模板 ────────────────────────────────
+# 插件只是调度壳：它启动包内 Codex / Claude Code 原生进程，真正干活的是
+# 模型服务端点。dsh 0.2.2 的两个 provider 把「原生配置作为权威来源」，
+# 并会清理凭据类环境变量，所以必须写产品原生配置文件，不能只 export env。
+# 这里只放模板（占位符），不写任何 Key；用户在目标机上填自己的 DeepSeek Key。
+write_subagent_templates() {
+  local dir="$1"
+  mkdir -p "$dir"
+
+  # Codex：DeepSeek 官方配置（~/.codex/config.toml）。
+  # 用 experimental_bearer_token 承载 Key，wire_api=responses（DeepSeek 原生支持）。
+  cat > "$dir/codex-config.toml.example" <<'EOF'
+# Copy to: ~/.codex/config.toml
+# Replace YOUR_DEEPSEEK_API_KEY with a key from https://platform.deepseek.com/api_keys
+# DeepSeek officially supports Codex over the Responses API.
+model = "deepseek-flash"
+model_provider = "deepseek"
+preferred_auth_method = "apikey"
+forced_login_method = "api"
+model_reasoning_effort = "high"
+
+[model_providers.deepseek]
+name = "deepseek"
+base_url = "https://api.deepseek.com/"
+wire_api = "responses"
+experimental_bearer_token = "YOUR_DEEPSEEK_API_KEY"
+EOF
+
+  # Claude Code：DeepSeek 官方环境变量（~/.claude/settings.json 的 env 段）。
+  # provider 省略 settingSources，SDK 会读用户级 settings.json，所以放这里生效。
+  cat > "$dir/claude-code-settings.json.example" <<'EOF'
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+    "ANTHROPIC_AUTH_TOKEN": "YOUR_DEEPSEEK_API_KEY",
+    "ANTHROPIC_MODEL": "deepseek-flash[1m]",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-flash[1m]",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash[1m]",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "deepseek-flash"
+  }
+}
+EOF
+
+  cat > "$dir/README.md" <<'EOF'
+# 两个 subagent 的端点配置（必读）
+
+包里预装的两个 subagent 插件**只是调度壳**：它们启动包内的 Codex / Claude Code
+原生进程，然后传任务、收结果。真正「具备编程能力」的是模型服务端点，
+打包带不进去，需要你在目标机上填一个 DeepSeek API Key 才能用。
+
+> 推荐直接接 DeepSeek 官方端点（国内可达、无需 OpenAI / Anthropic 账号）。
+> 这两份配置来自 DeepSeek 官方文档，dsh 上游的 e2e 测试也是这么配的。
+
+## 1. 准备 Key
+
+在 https://platform.deepseek.com/api_keys 创建一个 `sk-` 开头的 API Key。
+调用按 token 计费；子代理会独立开一轮完整会话，比主对话更费 token。
+
+## 2. 配置 Codex 子代理
+
+```bash
+mkdir -p ~/.codex
+cp codex-config.toml.example ~/.codex/config.toml
+sed -i 's/YOUR_DEEPSEEK_API_KEY/你的Key/' ~/.codex/config.toml
+```
+
+## 3. 配置 Claude Code 子代理
+
+```bash
+mkdir -p ~/.claude
+cp claude-code-settings.json.example ~/.claude/settings.json
+sed -i 's/YOUR_DEEPSEEK_API_KEY/你的Key/' ~/.claude/settings.json
+```
+
+## 4. 重启 dsh
+
+```bash
+dsh web --no-open       # 关掉旧的 web，再起一次
+```
+
+然后在 Web UI 里委派一个只读任务（例如「列出当前目录的文件，不要修改」）验证。
+两个子代理共用同一个 DeepSeek Key，额度合并计算。
+
+## 为什么不能只靠环境变量
+
+dsh 0.2.2 的 provider 会把父环境里带凭据特征的环境变量清掉，再由配置层显式
+注入；同时它们把**产品原生配置作为权威来源**。所以 Key 必须写进上面两份
+原生配置（`~/.codex/config.toml` 与 `~/.claude/settings.json`），
+而不是 `export OPENAI_API_KEY` / `export ANTHROPIC_API_KEY`。
+
+## 常见失败
+
+- 报 `401` / `Authentication Fails`：Key 没替换，或写进了环境变量而不是配置文件。
+- 报 `model not found`：模型名写错，保持 `deepseek-flash` / `deepseek-v4-pro`。
+- 一直超时：目标机到 `api.deepseek.com` 的网络不通（国内一般可达）。
+
+EOF
+
+  ok "subagent 端点模板已生成（$dir：仅占位符，不含 Key）"
+}
+write_subagent_templates "$APP/subagent-endpoints"
 
 # ── ⑥ 打包 ────────────────────────────────────────────────────────────────
 say "⑥ 打包"
@@ -1386,14 +2185,22 @@ tar -czf "$TARBALL_OUT" -C "$STAGE" "$STAGE_NAME" || die "打包失败"
 TAR_LIST="$WORK/tarlist.txt"
 tar -tzf "$TARBALL_OUT" > "$TAR_LIST" 2>/dev/null || die "读不出刚打好的包（tar 损坏）"
 for need in "$STAGE_NAME/install.sh" "$STAGE_NAME/runtime/bin/node" \
-            "$STAGE_NAME/kernel/node_modules/@deepseek-ai/dsh/lib/bin.js" "$STAGE_NAME/说明.md"; do
+            "$STAGE_NAME/kernel/node_modules/@deepseek-ai/dsh/lib/bin.js" "$STAGE_NAME/说明.md" \
+            "$STAGE_NAME/subagent-endpoints/codex-config.toml.example" \
+            "$STAGE_NAME/subagent-endpoints/claude-code-settings.json.example" \
+            "$STAGE_NAME/subagent-endpoints/README.md"; do
   grep -qxF "$need" "$TAR_LIST" || die "包内缺少关键文件：$need"
 done
-grep -q "^$STAGE_NAME/runtime/bin/pnpm$" "$TAR_LIST" \
-  && ok "包内已含 pnpm（dsh plugin 可用）" \
-  || warn "包内没有 pnpm —— 离线机上 dsh plugin 将不可用（见 说明.md 的补装办法）"
-# 默认带的两个 subagent 插件必须真的进了 tar，不能只在 MANIFEST 里写一句
-if [ "$PLUGIN_STATUS" = "bundled" ]; then
+if [ "$PNPM_BUNDLE" = "1" ]; then
+  grep -q "^$STAGE_NAME/runtime/bin/pnpm$" "$TAR_LIST" \
+    && ok "包内已含 pnpm（dsh plugin 可用）" \
+    || warn "包内没有 pnpm —— 离线机上 dsh plugin 将不可用（见 说明.md 的补装办法）"
+else
+  ok "兼容模式：包内不含 pnpm（与 0.2.1-rc.2 旧包结构一致）"
+fi
+# 默认带的插件必须真的进了 tar，不能只在 MANIFEST 里写一句。
+# partial（社区插件装不上）也照样逐个核对，缺哪个明确报哪个。
+if [[ "$PLUGIN_STATUS" == bundled* ]]; then
   for n in "${PLUGIN_NAMES[@]}"; do
     grep -qxF "$STAGE_NAME/home-template/profiles/web/node_modules/$n/package.json" "$TAR_LIST" \
       && ok "包内已含插件 $n" \
@@ -1403,11 +2210,21 @@ fi
 SHA="$(sha256sum "$TARBALL_OUT" | awk '{print $1}')"
 SIZE="$(du -h "$TARBALL_OUT" | cut -f1)"
 printf '%s  %s\n' "$SHA" "$(basename "$TARBALL_OUT")" > "$OUT/$STAGE_NAME.sha256"
-PNPM_MANIFEST="$([ -f "$STAGE/$STAGE_NAME/runtime/bin/pnpm" ] && echo "pnpm $PNPM_VERSION (bundled)" || echo 'pnpm MISSING')"
-printf 'version        : %s\nversion_source : %s\narch           : %s\nnode           : %s\npnpm           : %s\nplugins        : %s\nextra_plugins  : %s\nextra_specs    : %s\nfile           : %s\nsize           : %s\nsha256         : %s\n' \
+if [ "$PNPM_BUNDLE" = "1" ]; then
+  PNPM_MANIFEST="$([ -f "$STAGE/$STAGE_NAME/runtime/bin/pnpm" ] && echo "pnpm $PNPM_VERSION (bundled)" || echo 'pnpm MISSING')"
+else
+  PNPM_MANIFEST="not bundled (legacy / --no-pnpm)"
+fi
+# plugin_versions 是「打包阶段检查更新」的留痕：每行一个插件，
+# 记录本次实际用的版本、当时 registry 的 npm latest、版本来源。
+PLUGIN_VERSIONS_TEXT="$(printf '%s\n' "${PLUGIN_VERSION_ROWS[@]:-(none)}" | paste -sd '; ' - 2>/dev/null \
+                        || printf '%s' "${PLUGIN_VERSION_ROWS[*]:-(none)}")"
+printf 'version        : %s\nversion_source : %s\narch           : %s\nnode           : %s\npnpm           : %s\ncompat_mode    : %s\nplugins        : %s\nextra_plugins  : %s\nextra_specs    : %s\nplugin_versions: %s\nsubagent_endpoints: %s\nfile           : %s\nsize           : %s\nsha256         : %s\n' \
   "$DSH_VERSION" "$DSH_VERSION_SOURCE" "$ARCH" "$NODE_RUNTIME_VER" "$PNPM_MANIFEST" \
+  "$([ "$LEGACY" = "1" ] && echo 'legacy (0.2.1-rc.2 结构)' || echo 'standard')" \
   "$([ "$SLIM" = "1" ] && echo 'not bundled (--slim)' || echo 'bundled')" \
-  "$PLUGIN_STATUS" "${PLUGIN_SPECS_TEXT:-(none)}" \
+  "$PLUGIN_STATUS" "${PLUGIN_SPECS_TEXT:-(none)}" "$PLUGIN_VERSIONS_TEXT" \
+  "templates bundled (DeepSeek endpoints; fill key on target host)" \
   "$(basename "$TARBALL_OUT")" "$SIZE" "$SHA" > "$OUT/$STAGE_NAME.MANIFEST.txt"
 
 say "构建完成"
@@ -1415,14 +2232,22 @@ ok "产物：$TARBALL_OUT"
 ok "dsh $DSH_VERSION（$DSH_VERSION_SOURCE）· 架构 $ARCH"
 ok "插件：$PLUGIN_STATUS ${PLUGIN_SPECS_TEXT:+($PLUGIN_SPECS_TEXT)}"
 ok "体积：$SIZE  sha256：$SHA"
+BUNDLE_TIP="本包已内置四个插件：两个官方 subagent（版本与 dsh $DSH_VERSION 对齐）
++ 两个社区插件 dsh-context / dsh-guizang-design（各自 npm latest）；
+想确认看同目录的 .MANIFEST.txt 的 extra_specs 一行。"
+if [ "$LEGACY" = "1" ]; then
+  BUNDLE_TIP="本包为兼容模式（$LEGACY_VERSION 旧包结构）：不内置 pnpm、不预装任何插件，
+Node 自动沿用 v22.x。想确认看同目录的 .MANIFEST.txt 里的 compat_mode 一行。"
+fi
 cat <<TIP
 
 离线机上安装：
+  把 tar.gz 原件拷到目标机，在目标机本机解压 —— 不要在 Windows 解压后拷文件夹，
+  那样会丢掉执行位与本机安全标签，KYSEC 机器会直接报「权限不够」。
   tar -xzf $(basename "$TARBALL_OUT")
   cd $STAGE_NAME
   bash install.sh
   dsh web --no-open            # 然后浏览器访问 http://127.0.0.1:3080
 
-本包已内置 @deepseek-ai/dsh-subagent-codex 与 @deepseek-ai/dsh-subagent-claude-code，
-版本与 dsh $DSH_VERSION 对齐；想确认看同目录的 .MANIFEST.txt。
+$BUNDLE_TIP
 TIP
