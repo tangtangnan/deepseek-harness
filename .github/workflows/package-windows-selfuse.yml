@@ -311,24 +311,24 @@ jobs:
 
           $lockFile = Join-Path $lockDir 'package-lock.json'
           if (-not (Test-Path -LiteralPath $lockFile -PathType Leaf)) { throw 'package-lock.json was not generated' }
-          $lock = [IO.File]::ReadAllText($lockFile, [Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+          # Windows PowerShell 5.1 ConvertFrom-Json cannot parse the "" root entry
+          # that npm writes into lockfileVersion 2/3 "packages". Use node (npm needs it).
+          $lockJs = 'const j=JSON.parse(require("fs").readFileSync(process.argv[2],"utf8"));for(const [k,v] of Object.entries(j.packages||{})){const i=k.lastIndexOf("node_modules/");if(i<0)continue;const n=k.slice(i+13);if(!n||!v.version||!v.resolved||n.startsWith("@deepseek-ai/"))continue;console.log([n,v.version,v.resolved].join("\t"))}'
+          # Write the JS to a file: Windows PowerShell 5.1 strips embedded double
+          # quotes when passing a string to a native executable (node -e ...).
+          $lockJsFile = Join-Path $lockDir 'selfuse-lock-parse.js'
+          [IO.File]::WriteAllText($lockJsFile, $lockJs, [Text.UTF8Encoding]::new($false))
+          $lockRows = & node $lockJsFile $lockFile
+          if ($LASTEXITCODE -ne 0) { throw 'node could not parse package-lock.json' }
           $seen = @{}
           $targets = New-Object System.Collections.Generic.List[object]
-          if ($null -ne $lock.packages) {
-            foreach ($prop in $lock.packages.PSObject.Properties) {
-              $key = [string]$prop.Name
-              $idx = $key.LastIndexOf('node_modules/')
-              if ($idx -lt 0) { continue }
-              $pkgName = $key.Substring($idx + 'node_modules/'.Length)
-              $version = [string]$prop.Value.version
-              $url = [string]$prop.Value.resolved
-              if (-not $pkgName -or -not $version -or -not $url) { continue }
-              # dsh-family packages are already tarballed by release:pack; skip them.
-              if ($pkgName.StartsWith('@deepseek-ai/')) { continue }
-              if ($seen.ContainsKey($pkgName)) { continue }
-              $seen[$pkgName] = $true
-              $targets.Add([pscustomobject]@{ Name=$pkgName; Version=$version; Url=$url })
-            }
+          foreach ($row in $lockRows) {
+            $parts = $row -split "`t"
+            if ($parts.Count -lt 3) { continue }
+            $pkgName = $parts[0]; $version = $parts[1]; $url = $parts[2]
+            if ($seen.ContainsKey($pkgName)) { continue }
+            $seen[$pkgName] = $true
+            $targets.Add([pscustomobject]@{ Name=$pkgName; Version=$version; Url=$url })
           }
           foreach ($n in $names) {
             if (-not $seen.ContainsKey($n)) {
