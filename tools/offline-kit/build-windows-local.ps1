@@ -34,7 +34,7 @@
 param(
     [string] $RepoRoot = (Get-Location).Path,
     [string] $ExtraBundles = '@deepseek-ai/dsh-subagent-codex, @deepseek-ai/dsh-subagent-claude-code',
-    [bool]   $EnableExtraBundles = $true,
+    [bool]   $EnableExtraBundles = $false,
     # Third-party npm packages (bare name = npm latest at build time; pin with name@version).
     [string] $CommunityPlugins = 'dsh-context, dsh-guizang-design',
     [bool]   $CommunityClosure = $true,
@@ -305,7 +305,12 @@ if ($list.Count -gt 0) {
     if ($setDirty) { [IO.File]::WriteAllText($setPath, $setText, $enc) }
 
     # 2) web profile template (auto-enable after install)
+    # WARNING: upstream keeps the subagents in ON_DEMAND_BUNDLES and third-party
+    # names are not official bundles. Listing them in PROFILE_TEMPLATES.web makes a
+    # fresh profile (dependencies:{}) fail to resolve those rows, so the packaging
+    # runtime smoke dies with "run prepare:dsh failed". Keep $EnableExtraBundles=$false.
     if ($EnableExtraBundles) {
+        Info 'WARNING: EnableExtraBundles=true is expected to break the runtime smoke (bundle rows unresolvable in a fresh profile)'
         $tplText = [IO.File]::ReadAllText($tplPath, $enc)
         $t = [regex]::Match($tplText, '(web:\s*\{\s*\r?\n\s*bundles:\s*\[)([^\]]*)(\],)')
         if (-not $t.Success) { Fail "Unexpected $tplPath layout - check PROFILE_TEMPLATES.web" }
@@ -318,7 +323,7 @@ if ($list.Count -gt 0) {
             Info "patched PROFILE_TEMPLATES.web (+$($tAdd.Count))"
         } else { Info 'web template already lists every requested bundle' }
     } else {
-        Info 'EnableExtraBundles=false: shipped but NOT auto-enabled (offline installs cannot enable them later)'
+        Info 'EnableExtraBundles=false: plugins are bundled into the installer but NOT auto-enabled'
     }
 } else {
     Info 'no extra bundles requested - official default content only'
@@ -345,7 +350,25 @@ try {
     if ($BuildVersion) { $buildArgs += @('--build-version', $BuildVersion) }
     Info "build: pnpm $($buildArgs -join ' ')"
     pnpm @buildArgs
-    if ($LASTEXITCODE -ne 0) { Fail "Packaging failed. See $(Join-Path $root 'apps/desktop/.desktop-build/packaging-runs/')" }
+    $code = $LASTEXITCODE
+    $runs = Join-Path $root 'apps/desktop/.desktop-build/packaging-runs'
+    if (Test-Path -LiteralPath $runs) {
+        Info "=== packaging evidence: $runs ==="
+        $files = @(Get-ChildItem -LiteralPath $runs -Recurse -File -Force -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)
+        if ($files.Count -eq 0) { Info '(no evidence files found)' }
+        foreach ($f in $files) {
+            Info "--- $($f.FullName) ($($f.Length) bytes) ---"
+            if ($f.Length -gt 512000) { Info '(skipped: too large)'; continue }
+            try {
+                $txt = [IO.File]::ReadAllText($f.FullName)
+                if ($txt.Length -gt 12000) { $txt = '...[truncated]...' + $txt.Substring($txt.Length - 12000) }
+                Write-Host $txt
+            } catch { Info "(unreadable: $($_.Exception.Message))" }
+        }
+    } else {
+        Info "no packaging-runs directory at $runs"
+    }
+    if ($code -ne 0) { Fail "Packaging failed with exit code $code. Evidence printed above and kept under $runs" }
 } finally {
     Pop-Location
 }
