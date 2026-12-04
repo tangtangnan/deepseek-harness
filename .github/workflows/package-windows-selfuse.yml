@@ -313,7 +313,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $lockFile -PathType Leaf)) { throw 'package-lock.json was not generated' }
           # Windows PowerShell 5.1 ConvertFrom-Json cannot parse the "" root entry
           # that npm writes into lockfileVersion 2/3 "packages". Use node (npm needs it).
-          $lockJs = 'const j=JSON.parse(require("fs").readFileSync(process.argv[2],"utf8"));for(const [k,v] of Object.entries(j.packages||{})){const i=k.lastIndexOf("node_modules/");if(i<0)continue;const n=k.slice(i+13);if(!n||!v.version||!v.resolved||n.startsWith("@deepseek-ai/"))continue;console.log([n,v.version,v.resolved].join("\t"))}'
+          $lockJs = 'const j=JSON.parse(require("fs").readFileSync(process.argv[2],"utf8"));const m=new Map();const cmp=(a,b)=>{const x=a.split(/[.+-]/),y=b.split(/[.+-]/);for(let i=0;i<Math.max(x.length,y.length);i++){const p=parseInt(x[i]||"0",10)||0,q=parseInt(y[i]||"0",10)||0;if(p!==q)return p-q}return 0};for(const [k,v] of Object.entries(j.packages||{})){const i=k.lastIndexOf("node_modules/");if(i<0)continue;const n=k.slice(i+13);if(!n||!v.version||!v.resolved||n.startsWith("@deepseek-ai/")||n.startsWith("@types/"))continue;const old=m.get(n);if(!old||cmp(v.version,old.v)>0)m.set(n,{v:v.version,u:v.resolved})}for(const [n,e] of m)console.log([n,e.v,e.u].join("\t"))'
           # Write the JS to a file: Windows PowerShell 5.1 strips embedded double
           # quotes when passing a string to a native executable (node -e ...).
           $lockJsFile = Join-Path $lockDir 'selfuse-lock-parse.js'
@@ -344,7 +344,11 @@ jobs:
             $targets = @($targets | Where-Object { $names -contains $_.Name })
           }
           foreach ($t in $targets) {
-            $safe = ($t.Name -replace '[^A-Za-z0-9._-]','-') + '-' + ($t.Version -replace '[^A-Za-z0-9._-]','-') + '.tgz'
+            # prepare-package-set.ts rejects filenames not starting with [A-Za-z0-9],
+            # and tar treats a leading "-" as an option. Strip the @ and slash first.
+            $baseName = ($t.Name -replace '^@','' -replace '/','-' -replace '[^A-Za-z0-9._-]','-').TrimStart('-')
+            if (-not $baseName) { $baseName = 'npm-package' }
+            $safe = $baseName + '-' + ($t.Version -replace '[^A-Za-z0-9._-]','-') + '.tgz'
             $dest = Join-Path $outDir $safe
             $ok = $false
             for ($attempt = 1; $attempt -le 3 -and -not $ok; $attempt++) {
