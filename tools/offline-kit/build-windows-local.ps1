@@ -37,7 +37,7 @@ param(
     [bool]   $EnableExtraBundles = $false,
     # Third-party npm packages (bare name = npm latest at build time; pin with name@version).
     [string] $CommunityPlugins = 'dsh-context, dsh-guizang-design',
-    [bool]   $CommunityClosure = $true,
+    [bool]   $CommunityClosure = $false,
     [switch] $SkipCommunityStage,
     [ValidateSet('3', '7')]
     [string] $CompressionLevel = '3',
@@ -226,7 +226,16 @@ if ($CommunityPlugins -and -not $SkipCommunityStage) {
             $seen[$n] = $true
         }
     }
-    if (-not $CommunityClosure) { $targets = @($targets | Where-Object { $communityNames -contains $_.Name }) }
+    if (-not $CommunityClosure) {
+        $targets = @($targets | Where-Object { $communityNames -contains $_.Name })
+        Info 'CommunityClosure=false: staging plugin tarballs only; their npm dependencies resolve from the registry during the runtime install and are still baked into the installer'
+    } else {
+        Info 'WARNING: CommunityClosure=true stages the whole dependency closure.'
+        Info 'WARNING: prepare-package-set pulls every dependency found in the input dirs into the package set,'
+        Info 'WARNING: and desktopCorePackageOverrides turns each into a file: override, replacing versions the'
+        Info 'WARNING: official runtime resolves from the registry (observed: get-stream under execa v9 ->'
+        Info 'WARNING: SyntaxError: ... does not provide an export named getStreamAsArray -> run prepare:dsh failed).'
+    }
     foreach ($t in $targets) {
         # prepare-package-set.ts rejects filenames not starting with [A-Za-z0-9],
         # and tar treats a leading "-" as an option. Strip the @ and slash first.
