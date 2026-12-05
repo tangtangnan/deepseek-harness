@@ -26,13 +26,23 @@
 #   ① extra_bundles：本仓库 workspace 包（packages/*/* 或 apps/*），默认两个 subagent。
 #      releaseFamily('dsh') 会打成 tarball（unsigned 走 pack-local-packages.ts），
 #      再补进 prepare-package-set.ts 的 ROOT_PACKAGES 闭包根。
-#   ② community_plugins：第三方 npm 插件 spec，默认 dsh-context@0.90.0 与
+#   ② community_plugins：第三方 npm 插件 spec，默认 dsh-context 与
 #      dsh-guizang-design（裸包名＝每次构建解析 npm latest，不写死版本）。
 #      它们不在 packedDsh 里，不能直接塞 extra_bundles，
-#      否则报 "packed inputs omit ..."。本 workflow 先 npm resolve 出完整依赖闭包，
-#      把每个包下载成 tarball 放到 .selfuse-community/，再把该目录加进
-#      prepare-package-set.ts 的 defaultInputs + ROOT_PACKAGES，和官方包一起内置。
-#      这样 exe 里就是完整离线包，装完即可用，不需要再联网装插件。
+#      否则报 "packed inputs omit ..."。本 workflow 把插件本体下载成 tarball 放到
+#      .selfuse-community/，再把该目录加进 prepare-package-set.ts 的
+#      defaultInputs + ROOT_PACKAGES，和官方包一起内置。
+#      插件自己的 npm 依赖不打包成 tarball：运行时装机阶段（prepare:dsh 的
+#      `pnpm install --lockfile-only` + `--prod --frozen-lockfile`）会从 registry
+#      解析并落进 runtime node_modules，结果同样被打进 exe，装完照样离线可用。
+#   · 【community_dependency_closure 默认 false，别开】上游
+#     selectDesktopPackageClosure 会把「输入目录里凡是存在的依赖」全部拉进
+#     package set，而 desktopCorePackageOverrides 又把 set 里每个包变成
+#     `file:` override —— 于是闭包 tarball 会把官方运行时本来从 registry 解析的
+#     版本顶掉。实测：get-stream 被顶成旧 major，execa v9 直接
+#     `SyntaxError: The requested module 'get-stream' does not provide an export
+#     named 'getStreamAsArray'`，冒烟挂在 `runtime:smoke`，最终
+#     `desktop package: run prepare:dsh failed`。
 #   enable_extra_bundles=true 时两组名字都会写进 PROFILE_TEMPLATES.web.bundles，
 #   装完默认启用。**默认已改为 false**：上游把两个 subagent 放在 ON_DEMAND_BUNDLES
 #   （“按需安装”的公开 release 成员，本就不该出现在 profile 默认 bundle 列表里），
@@ -42,7 +52,7 @@
 #   Loader 直接 import 失败 —— 打包期的 runtime 冒烟（smokeDesktopRuntime 里
 #   `dsh plugin add` 走 execFile）就会以 “Command failed” 退出，
 #   最终报 `desktop package: run prepare:dsh failed`。
-#   因此现在只「内置」不「默认启用」：插件本体 + 依赖闭包都在 exe 里，离线可用。
+#   因此现在只「内置」不「默认启用」：插件本体在 exe 里，离线可用。
 #   · 官方 dsh-family 包会被排除在第三方 tarball 之外（避免 duplicate packed package）。
 #   · 两个社区插件各带自己的 engines.dsh 兼容范围，默认用裸包名。
 #   · 【打包阶段检查更新】每次构建都重新查一遍：
@@ -95,9 +105,9 @@ on:
         default: 'dsh-context, dsh-guizang-design'
         required: false
       community_dependency_closure:
-        description: '把第三方插件的 npm 依赖闭包也下载并内置（离线安装必需）；关闭则只放插件本体'
+        description: '【不建议】把第三方插件的 npm 依赖闭包也下载成 tarball 内置。默认关闭：闭包里的包会被 prepare-package-set 拉进 package set，再被 desktopCorePackageOverrides 变成 file: 覆盖，把官方运行时本来从 registry 解析的版本顶掉（实测 get-stream 被顶成旧版，execa 直接 SyntaxError）。关闭后依赖在构建期从 npm 解析并照样打进 exe'
         type: boolean
-        default: true
+        default: false
         required: false
       enable_extra_bundles:
         description: '【不建议】把插件名写进 PROFILE_TEMPLATES.web.bundles 装完默认启用。官方 subagent 属于 ON_DEMAND_BUNDLES、第三方插件不是官方 bundle，写进去会让 profile 启动/运行时冒烟失败；默认只内置不启用'
@@ -350,6 +360,17 @@ jobs:
           }
           if ($env:SELFUSE_CLOSURE -ne 'true') {
             $targets = @($targets | Where-Object { $names -contains $_.Name })
+            'community_dependency_closure=false: staging plugin tarballs only'
+            '  their npm dependencies resolve from the registry during the runtime install'
+            '  and are still baked into the installer, so offline use is unaffected'
+          } else {
+            'WARNING: community_dependency_closure=true stages the whole dependency closure.'
+            'WARNING: prepare-package-set pulls EVERY dependency found in the input dirs into the'
+            'WARNING: package set, and desktopCorePackageOverrides turns each one into a file:'
+            'WARNING: override - silently replacing versions the official runtime resolves from'
+            'WARNING: the registry. Observed failure: get-stream forced to an old major under'
+            'WARNING: execa v9 -> "SyntaxError: The requested module get-stream does not provide'
+            'WARNING: an export named getStreamAsArray" -> run prepare:dsh failed.'
           }
           foreach ($t in $targets) {
             # prepare-package-set.ts rejects filenames not starting with [A-Za-z0-9],
