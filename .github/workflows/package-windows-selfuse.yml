@@ -44,15 +44,11 @@
 #     named 'getStreamAsArray'`，冒烟挂在 `runtime:smoke`，最终
 #     `desktop package: run prepare:dsh failed`。
 #   enable_extra_bundles=true 时两组名字都会写进 PROFILE_TEMPLATES.web.bundles，
-#   装完默认启用。**默认已改为 false**：上游把两个 subagent 放在 ON_DEMAND_BUNDLES
-#   （“按需安装”的公开 release 成员，本就不该出现在 profile 默认 bundle 列表里），
-#   而 dsh-context / dsh-guizang-design 是第三方包、根本不是官方 bundle。
-#   把它们塞进 web 模板后，新建 profile 的 package.json 只有
-#   `dependencies: {}`（app-boot 的 initProfile），bundle 行在 profile 里解析不到包，
-#   Loader 直接 import 失败 —— 打包期的 runtime 冒烟（smokeDesktopRuntime 里
-#   `dsh plugin add` 走 execFile）就会以 “Command failed” 退出，
-#   最终报 `desktop package: run prepare:dsh failed`。
-#   因此现在只「内置」不「默认启用」：插件本体在 exe 里，离线可用。
+#   装完默认启用。默认 true：离线环境必须这样，否则插件虽在 exe 里却不在启用
+#   列表里，界面看不到，而在应用内手动启用会走按需安装（联网）→ 离线失败。
+#   四个插件都声明了 dsh.bundle，且 app-boot 的 resolveBundleDir 会「先从 dsh
+#   安装目录解析、再回退到 profile」，所以插件本体已在 exe 里时启用不需要重新下载。
+#   关闭（false）仅用于排查打包期 runtime:smoke 失败。
 #   · 官方 dsh-family 包会被排除在第三方 tarball 之外（避免 duplicate packed package）。
 #   · 两个社区插件各带自己的 engines.dsh 兼容范围，默认用裸包名。
 #   · 【打包阶段检查更新】每次构建都重新查一遍：
@@ -61,8 +57,16 @@
 #     写进构建摘要 + GITHUB_OUTPUT，并用锁定 spec 去下 tarball；
 #     Verify bundled plugins 再核对成品里的版本 == 检查时的版本。
 #     主仓库代码更新到最新后，下次构建自动跟上，不用改任何输入。
+#   · 【兼容性闸门】同一预检步骤还会按 app-boot 的 evaluatePluginCompatibility
+#     规则校验每个第三方插件的 engines.dsh（没有则看 @deepseek-ai/dsh* peer）
+#     是否接受本次源码的 dsh 版本（读 packages/boot/app-boot/package.json），
+#     不兼容直接失败 —— 不再产出「装完插件页显示未运行」的包。
 #     升级 dsh 后如不兼容，把 community_plugins 留空即可优雅回退，
 #     也可以在输入里写 dsh-context@0.90.0 这种固定版本（会标注 pinned by input）。
+#   · 与 Linux 离线包的区别：Linux 的两个 subagent 从 npm 装、且它们的
+#     dist-tags.latest 长期停在 0.0.1-rc.1，必须显式对齐 dsh 版本；Windows 的
+#     两个 subagent 是本仓库 workspace 包（peer 写 workspace:*），版本来自
+#     本次 checkout 的源码，天然与 dsh 同步，不存在该问题。
 #
 # 【为什么不需要 .env.windows 手工配置】
 #   不设 DSH_PACKAGING_PRESET 时，构建脚本读 apps/desktop/.env.windows。
@@ -84,7 +88,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: '打包源码分支 / tag（本仓库内的 ref，默认 master）'
+        description: '打包源码分支 / tag / commit（本仓库内的 ref，默认 master）。要与 Linux 离线包版本一致，填 0.2.2-rc.5 对应的 commit：a3d319bdac5b60bcea943b542f4b6bcbeb755a40'
         type: string
         default: master
         required: true
@@ -110,9 +114,14 @@ on:
         default: false
         required: false
       enable_extra_bundles:
-        description: '【不建议】把插件名写进 PROFILE_TEMPLATES.web.bundles 装完默认启用。官方 subagent 属于 ON_DEMAND_BUNDLES、第三方插件不是官方 bundle，写进去会让 profile 启动/运行时冒烟失败；默认只内置不启用'
+        description: '把插件名写进 PROFILE_TEMPLATES.web.bundles，装完默认启用。默认开启：四个插件本体已内置进 exe，装完即启用、全程离线，不需要在应用内点安装。关闭则插件仍在 exe 里但不启用，在应用内手动启用会走按需安装（联网），离线环境会失败'
         type: boolean
-        default: false
+        default: true
+        required: false
+      expect_version:
+        description: '期望的 dsh 版本号（留空＝不校验）。填了则本次源码的 packages/boot/app-boot/package.json 版本必须等于它，否则构建失败。用于把 Windows 锁在和 Linux 离线包同一条版本线上'
+        type: string
+        default: ''
         required: false
       build_version:
         description: '自定义版本号（留空＝跟随仓库产品版本）；须符合该仓库的 build-version 规则'
@@ -182,6 +191,8 @@ jobs:
           cache: 'pnpm'
 
       - name: Diagnostics
+        env:
+          SELFUSE_EXPECT_VERSION: ${{ inputs.expect_version }}
         run: |
           "runner      : $env:RUNNER_OS $env:RUNNER_ARCH ($env:RUNNER_NAME)"
           "node        : $(node --version)"
@@ -192,6 +203,27 @@ jobs:
           "VSWhere     : $(Test-Path 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe')"
           Get-PSDrive -Name C,D -ErrorAction SilentlyContinue |
             ForEach-Object { "disk $($_.Name) free: $([math]::Round($_.Free/1GB,1)) GB" }
+
+          # Version guard. The Windows build takes its version from the checked-out
+          # SOURCE, while the Linux offline kit takes it from npm dist-tags.latest,
+          # so the two drift apart unless the ref is pinned. When expect_version is
+          # set, fail early instead of producing an installer whose version silently
+          # differs from the Linux package.
+          $bootPkg = 'packages/boot/app-boot/package.json'
+          if (Test-Path -LiteralPath $bootPkg -PathType Leaf) {
+            $srcVersion = [string](Get-Content -LiteralPath $bootPkg -Raw | ConvertFrom-Json).version
+            "dsh version : $srcVersion (from $bootPkg)"
+            if ($env:SELFUSE_EXPECT_VERSION) {
+              if ($srcVersion -ne $env:SELFUSE_EXPECT_VERSION) {
+                throw "version guard: expected dsh $env:SELFUSE_EXPECT_VERSION but this source ref is $srcVersion. Pick a source_ref whose version matches, or clear expect_version."
+              }
+              "version guard: OK ($srcVersion)"
+            } else {
+              'version guard: skipped (expect_version empty)'
+            }
+          } else {
+            "NOTE: $bootPkg not found; version guard skipped"
+          }
 
       - name: Install locked dependencies
         run: |
@@ -263,6 +295,59 @@ jobs:
             Append-Line $report ($name + "`t" + $used + "`t" + $latest + "`t" + $source)
             Append-Line $resolved ($name + '@' + $used)
             "checked $name = $used (npm latest $latest, $source)"
+          }
+
+          # 3) Compatibility gate. A plugin whose engines.dsh (else its @deepseek-ai/dsh-*
+          #    peers) does not accept the dsh version we are about to package shows up as
+          #    "not running" in the plugin page after install. Fail the build instead of
+          #    shipping that. Same rules as app-boot's evaluatePluginCompatibility:
+          #    engines.dsh decides alone, workspace:^/~/* peers mean "the running runtime".
+          if ($community.Count -gt 0) {
+            $compatJs = @(
+              'const fs=require("fs"),path=require("path"),cp=require("child_process");',
+              'const root=process.argv[2];',
+              'const specs=process.argv.slice(3);',
+              'let semver=null;',
+              'try{semver=require(require.resolve("semver",{paths:[root]}))}catch{}',
+              'if(!semver){try{const nm=path.join(root,"node_modules",".pnpm");for(const d of fs.readdirSync(nm)){if(!d.startsWith("semver@"))continue;try{semver=require(path.join(nm,d,"node_modules","semver"));break}catch{}}}catch{}}',
+              'if(!semver){console.log("SKIP: semver is not resolvable from the workspace; compatibility gate skipped");process.exit(0)}',
+              'let runtime="";',
+              'for(const rel of ["packages/boot/app-boot/package.json","package.json"]){try{runtime=String(JSON.parse(fs.readFileSync(path.join(root,rel),"utf8")).version||"");if(runtime)break}catch{}}',
+              'if(!runtime){console.log("SKIP: cannot read the dsh runtime version; compatibility gate skipped");process.exit(0)}',
+              'const ok=(r)=>semver.satisfies(runtime,String(r).trim(),{includePrerelease:true});',
+              'const bad=[];',
+              'for(const spec of specs){',
+              '  let meta={};',
+              '  try{meta=JSON.parse(cp.execSync("npm view "+spec+" engines peerDependencies --json",{encoding:"utf8"})||"{}")}catch(e){console.log("WARN: npm view failed for "+spec+"; gate skipped for it");continue}',
+              '  if(Array.isArray(meta))meta=meta[0]||{};',
+              '  const hasKey=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);',
+              '  const engines=hasKey(meta,"engines")?meta.engines:{};',
+              '  const peers=hasKey(meta,"peerDependencies")?meta.peerDependencies:meta;',
+              '  const unmet=[];',
+              '  if(Object.prototype.hasOwnProperty.call(engines,"dsh")){',
+              '    if(typeof engines.dsh!=="string"||!ok(engines.dsh))unmet.push("engines.dsh "+JSON.stringify(engines.dsh));',
+              '  }else{',
+              '    for(const [n,r] of Object.entries(peers||{})){',
+              '      if(n!=="@deepseek-ai/dsh"&&!n.startsWith("@deepseek-ai/dsh-"))continue;',
+              '      const req=["workspace:^","workspace:~","workspace:*"].includes(r)?runtime:r;',
+              '      if(!ok(req))unmet.push(n+" "+JSON.stringify(r));',
+              '    }',
+              '  }',
+              '  if(unmet.length)bad.push(spec+" requires "+unmet.join(", "));',
+              '  else console.log("OK "+spec+" accepts dsh "+runtime);',
+              '}',
+              'if(bad.length){console.error("INCOMPATIBLE with dsh "+runtime+":\\n  "+bad.join("\\n  "));process.exit(1)}'
+            ) -join "`n"
+            $compatFile = Join-Path $checkDir 'selfuse-compat.js'
+            [IO.File]::WriteAllText($compatFile, $compatJs, $enc)
+            $compatSpecs = @([IO.File]::ReadAllText($resolved, $enc) -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+            if ($compatSpecs.Count -gt 0) {
+              "compatibility gate: dsh runtime vs $($compatSpecs -join ', ')"
+              & node $compatFile $root @compatSpecs
+              if ($LASTEXITCODE -ne 0) {
+                throw "A community plugin does not accept the dsh version in this source ref. Pin a compatible version in community_plugins (e.g. dsh-context@0.90.0) or clear community_plugins."
+              }
+            }
           }
           $body = [IO.File]::ReadAllText($report, $enc).TrimEnd()
           if ($body) {
@@ -473,10 +558,10 @@ jobs:
             $tInner = $t.Groups[2].Value
             $tAdd = @($list | Where-Object { $tInner -notmatch [regex]::Escape("'" + $_ + "'") })
             if ($tAdd.Count -gt 0) {
-              'WARNING: enable_extra_bundles=true writes non-official bundles into PROFILE_TEMPLATES.web.'
-              'WARNING: a fresh profile has dependencies:{} and cannot resolve these rows, so the'
-              'WARNING: packaging-time runtime smoke (dsh plugin add) is expected to fail with'
-              'WARNING: "desktop package: run prepare:dsh failed". Set enable_extra_bundles=false.'
+              'NOTE: enable_extra_bundles=true writes these names into PROFILE_TEMPLATES.web.bundles.'
+              'NOTE: all of them declare dsh.bundle and resolveBundleDir looks in the dsh installation'
+              'NOTE: before the profile, so rows resolve from the bundled runtime. If the packaging-time'
+              'NOTE: runtime smoke fails here, set enable_extra_bundles=false and enable them in-app.'
               $newInner = $tInner.TrimEnd().TrimEnd(',') + ', ' + (($tAdd | ForEach-Object { "'" + $_ + "'" }) -join ', ')
               $tplText = $tplText.Substring(0, $t.Groups[2].Index) + $newInner + $tplText.Substring($t.Groups[2].Index + $t.Groups[2].Length)
               [IO.File]::WriteAllText($tplPath, $tplText, $enc)
@@ -485,6 +570,8 @@ jobs:
           } else {
             'enable_extra_bundles=false: plugins are bundled into the installer but NOT auto-enabled'
             '  (upstream keeps the subagents in ON_DEMAND_BUNDLES; third-party names are not official bundles)'
+            '  WARNING: on an offline machine these plugins will NOT show up, and enabling them in-app'
+            '  goes through on-demand install (needs network). Set enable_extra_bundles=true for offline use.'
           }
 
       # 生成 unsigned 专用的最小 dotenv。占位 origin 只用于通过策略校验，
