@@ -34,7 +34,7 @@
 param(
     [string] $RepoRoot = (Get-Location).Path,
     [string] $ExtraBundles = '@deepseek-ai/dsh-subagent-codex, @deepseek-ai/dsh-subagent-claude-code',
-    [bool]   $EnableExtraBundles = $false,
+    [bool]   $EnableExtraBundles = $true,
     # Third-party npm packages (bare name = npm latest at build time; pin with name@version).
     [string] $CommunityPlugins = 'dsh-context, dsh-guizang-design',
     [bool]   $CommunityClosure = $false,
@@ -42,6 +42,11 @@ param(
     [ValidateSet('3', '7')]
     [string] $CompressionLevel = '3',
     [string] $BuildVersion = '',
+    # Fail when the source dsh version differs from this. The Windows build takes
+    # its version from the checked-out SOURCE while the Linux offline kit takes it
+    # from npm dist-tags.latest, so pin the ref and assert the version to keep both
+    # on the same line. Example: -ExpectVersion '0.2.2-rc.5'
+    [string] $ExpectVersion = '',
     [switch] $SkipCheck,
     [switch] $SkipInstall,
     [switch] $ForceEnv
@@ -72,6 +77,23 @@ foreach ($tool in @('node', 'pnpm', 'git')) {
 Info "node: $(node --version) | pnpm: $(pnpm --version)"
 $product = (Get-Content -LiteralPath (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
 Info "product version: $product"
+
+# Version guard: the Windows build takes its version from the checked-out SOURCE,
+# while the Linux offline kit takes it from npm dist-tags.latest. Assert the
+# version when -ExpectVersion is given so the two cannot silently drift apart.
+$bootPkg = Join-Path $root 'packages/boot/app-boot/package.json'
+if (Test-Path -LiteralPath $bootPkg -PathType Leaf) {
+    $srcVersion = [string](Get-Content -LiteralPath $bootPkg -Raw | ConvertFrom-Json).version
+    Info "dsh version: $srcVersion (from packages/boot/app-boot/package.json)"
+    if ($ExpectVersion) {
+        if ($srcVersion -ne $ExpectVersion) {
+            Fail "version guard: expected dsh $ExpectVersion but this checkout is $srcVersion. Check out the matching ref, or drop -ExpectVersion."
+        }
+        Info "version guard: OK ($srcVersion)"
+    }
+} elseif ($ExpectVersion) {
+    Fail "version guard: -ExpectVersion $ExpectVersion was given but $bootPkg does not exist."
+}
 
 if ($env:DSH_PACKAGING_PRESET) {
     Fail 'DSH_PACKAGING_PRESET is set. Unset it: this script uses apps/desktop/.env.windows, not a machine preset.'
@@ -149,6 +171,57 @@ if (-not $SkipCommunityStage) {
         Append-Line $reportPath ($name + "`t" + $used + "`t" + $latest + "`t" + $source)
         Append-Line $resolvedPath ($name + '@' + $used)
         Info "checked $name = $used (npm latest $latest, $source)"
+    }
+
+    # Compatibility gate. A plugin whose engines.dsh (else its @deepseek-ai/dsh-*
+    # peers) does not accept the dsh version we are about to package shows up as
+    # "not running" in the plugin page after install. Fail instead of shipping that.
+    # Same rules as app-boot's evaluatePluginCompatibility: engines.dsh decides
+    # alone, and workspace:^/~/* peers mean "the running runtime".
+    $compatJs = @(
+        'const fs=require("fs"),path=require("path"),cp=require("child_process");',
+        'const root=process.argv[2];',
+        'const specs=process.argv.slice(3);',
+        'let semver=null;',
+        'try{semver=require(require.resolve("semver",{paths:[root]}))}catch{}',
+        'if(!semver){try{const nm=path.join(root,"node_modules",".pnpm");for(const d of fs.readdirSync(nm)){if(!d.startsWith("semver@"))continue;try{semver=require(path.join(nm,d,"node_modules","semver"));break}catch{}}}catch{}}',
+        'if(!semver){console.log("SKIP: semver is not resolvable from the workspace; compatibility gate skipped");process.exit(0)}',
+        'let runtime="";',
+        'for(const rel of ["packages/boot/app-boot/package.json","package.json"]){try{runtime=String(JSON.parse(fs.readFileSync(path.join(root,rel),"utf8")).version||"");if(runtime)break}catch{}}',
+        'if(!runtime){console.log("SKIP: cannot read the dsh runtime version; compatibility gate skipped");process.exit(0)}',
+        'const ok=(r)=>semver.satisfies(runtime,String(r).trim(),{includePrerelease:true});',
+        'const bad=[];',
+        'for(const spec of specs){',
+        '  let meta={};',
+        '  try{meta=JSON.parse(cp.execSync("npm view "+spec+" engines peerDependencies --json",{encoding:"utf8"})||"{}")}catch(e){console.log("WARN: npm view failed for "+spec+"; gate skipped for it");continue}',
+        '  if(Array.isArray(meta))meta=meta[0]||{};',
+        '  const hasKey=(o,k)=>Object.prototype.hasOwnProperty.call(o,k);',
+        '  const engines=hasKey(meta,"engines")?meta.engines:{};',
+        '  const peers=hasKey(meta,"peerDependencies")?meta.peerDependencies:meta;',
+        '  const unmet=[];',
+        '  if(Object.prototype.hasOwnProperty.call(engines,"dsh")){',
+        '    if(typeof engines.dsh!=="string"||!ok(engines.dsh))unmet.push("engines.dsh "+JSON.stringify(engines.dsh));',
+        '  }else{',
+        '    for(const [n,r] of Object.entries(peers||{})){',
+        '      if(n!=="@deepseek-ai/dsh"&&!n.startsWith("@deepseek-ai/dsh-"))continue;',
+        '      const req=["workspace:^","workspace:~","workspace:*"].includes(r)?runtime:r;',
+        '      if(!ok(req))unmet.push(n+" "+JSON.stringify(r));',
+        '    }',
+        '  }',
+        '  if(unmet.length)bad.push(spec+" requires "+unmet.join(", "));',
+        '  else console.log("OK "+spec+" accepts dsh "+runtime);',
+        '}',
+        'if(bad.length){console.error("INCOMPATIBLE with dsh "+runtime+":\\n  "+bad.join("\\n  "));process.exit(1)}'
+    ) -join "`n"
+    $compatFile = Join-Path $checkDir 'selfuse-compat.js'
+    [IO.File]::WriteAllText($compatFile, $compatJs, $enc)
+    $compatSpecs = @([IO.File]::ReadAllText($resolvedPath, $enc) -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
+    if ($compatSpecs.Count -gt 0) {
+        Info "compatibility gate: dsh runtime vs $($compatSpecs -join ', ')"
+        & node $compatFile $root @compatSpecs
+        if ($LASTEXITCODE -ne 0) {
+            Fail 'A community plugin does not accept the dsh version in this source ref. Pin a compatible version in -CommunityPlugins (e.g. dsh-context@0.90.0) or clear it.'
+        }
     }
 }
 $reportLines = @([IO.File]::ReadAllText($reportPath, $enc) -split "`n" | Where-Object { $_.Trim() })
@@ -314,12 +387,14 @@ if ($list.Count -gt 0) {
     if ($setDirty) { [IO.File]::WriteAllText($setPath, $setText, $enc) }
 
     # 2) web profile template (auto-enable after install)
-    # WARNING: upstream keeps the subagents in ON_DEMAND_BUNDLES and third-party
-    # names are not official bundles. Listing them in PROFILE_TEMPLATES.web makes a
-    # fresh profile (dependencies:{}) fail to resolve those rows, so the packaging
-    # runtime smoke dies with "run prepare:dsh failed". Keep $EnableExtraBundles=$false.
+    # Required for offline machines: without this the plugins sit in the exe but are
+    # not in the enable list, so they do not show up, and enabling them in-app goes
+    # through on-demand install (needs network). All four declare dsh.bundle and
+    # resolveBundleDir looks in the dsh installation before the profile, so rows
+    # resolve from the bundled runtime. Set -EnableExtraBundles $false only to
+    # diagnose a packaging-time runtime:smoke failure.
     if ($EnableExtraBundles) {
-        Info 'WARNING: EnableExtraBundles=true is expected to break the runtime smoke (bundle rows unresolvable in a fresh profile)'
+        Info 'NOTE: EnableExtraBundles=true writes these names into PROFILE_TEMPLATES.web.bundles; they declare dsh.bundle and resolveBundleDir looks in the dsh installation first, so rows resolve from the bundled runtime. If the packaging-time smoke fails here, set -EnableExtraBundles $false and enable them in-app.'
         $tplText = [IO.File]::ReadAllText($tplPath, $enc)
         $t = [regex]::Match($tplText, '(web:\s*\{\s*\r?\n\s*bundles:\s*\[)([^\]]*)(\],)')
         if (-not $t.Success) { Fail "Unexpected $tplPath layout - check PROFILE_TEMPLATES.web" }
@@ -333,6 +408,8 @@ if ($list.Count -gt 0) {
         } else { Info 'web template already lists every requested bundle' }
     } else {
         Info 'EnableExtraBundles=false: plugins are bundled into the installer but NOT auto-enabled'
+        Info '  WARNING: on an offline machine these plugins will NOT show up, and enabling them in-app'
+        Info '  goes through on-demand install (needs network). Use -EnableExtraBundles $true for offline use.'
     }
 } else {
     Info 'no extra bundles requested - official default content only'
