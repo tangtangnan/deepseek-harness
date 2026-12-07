@@ -213,14 +213,19 @@ if (-not $SkipCommunityStage) {
         '}',
         'if(bad.length){console.error("INCOMPATIBLE with dsh "+runtime+":\\n  "+bad.join("\\n  "));process.exit(1)}'
     ) -join "`n"
-    $compatFile = Join-Path $checkDir 'selfuse-compat.js'
+    # MUST be .cjs: the repo package.json declares "type": "module", so a .js file
+    # using require() dies with "require is not defined in ES module scope".
+    $compatFile = Join-Path $checkDir 'selfuse-compat.cjs'
     [IO.File]::WriteAllText($compatFile, $compatJs, $enc)
     $compatSpecs = @([IO.File]::ReadAllText($resolvedPath, $enc) -split '[\s,;]+' | Where-Object { $_ -ne '' } | Select-Object -Unique)
     if ($compatSpecs.Count -gt 0) {
         Info "compatibility gate: dsh runtime vs $($compatSpecs -join ', ')"
         & node $compatFile $root @compatSpecs
-        if ($LASTEXITCODE -ne 0) {
+        if ($LASTEXITCODE -eq 1) {
             Fail 'A community plugin does not accept the dsh version in this source ref. Pin a compatible version in -CommunityPlugins (e.g. dsh-context@0.90.0) or clear it.'
+        }
+        if ($LASTEXITCODE -ne 0) {
+            Fail "The compatibility gate script itself failed (exit $LASTEXITCODE) - this is a tooling error, not an incompatibility. See the output above."
         }
     }
 }
@@ -275,7 +280,8 @@ if ($CommunityPlugins -and -not $SkipCommunityStage) {
     $lockJs = 'const j=JSON.parse(require("fs").readFileSync(process.argv[2],"utf8"));const m=new Map();const cmp=(a,b)=>{const x=a.split(/[.+-]/),y=b.split(/[.+-]/);for(let i=0;i<Math.max(x.length,y.length);i++){const p=parseInt(x[i]||"0",10)||0,q=parseInt(y[i]||"0",10)||0;if(p!==q)return p-q}return 0};for(const [k,v] of Object.entries(j.packages||{})){const i=k.lastIndexOf("node_modules/");if(i<0)continue;const n=k.slice(i+13);if(!n||!v.version||!v.resolved||n.startsWith("@deepseek-ai/")||n.startsWith("@types/"))continue;const old=m.get(n);if(!old||cmp(v.version,old.v)>0)m.set(n,{v:v.version,u:v.resolved})}for(const [n,e] of m)console.log([n,e.v,e.u].join("\t"))'
     # Write the JS to a file: Windows PowerShell 5.1 strips embedded double
     # quotes when passing a string to a native executable (node -e ...).
-    $lockJsFile = Join-Path $lockDir 'selfuse-lock-parse.js'
+    # .cjs so it stays CommonJS even if this dir ever inherits "type": "module".
+    $lockJsFile = Join-Path $lockDir 'selfuse-lock-parse.cjs'
     [IO.File]::WriteAllText($lockJsFile, $lockJs, [Text.UTF8Encoding]::new($false))
     $lockRows = & node $lockJsFile $lockFile
     if ($LASTEXITCODE -ne 0) { Fail 'node could not parse package-lock.json' }
